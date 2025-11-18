@@ -149,9 +149,11 @@ def main():
                         help="When using --scoredocs-csv, number of top scored docs per query to treat as relevant (default: 1)")
     parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--index-type", choices=["standard", "binary"], default="standard",
+                        help="Index backend to use for search (default: standard)")
     args = parser.parse_args()
 
-    index = EmbeddingIndex(args.data_dir)
+    index = EmbeddingIndex(args.data_dir, index_type=args.index_type)
     qids, q_texts = load_queries_from_file(args.queries)
 
     # embed queries using the same model metadata
