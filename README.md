@@ -28,8 +28,20 @@ pip install -r requirements.txt
 python runner.py --input docs.txt --out-dir ./data --model all-MiniLM-L6-v2 --batch-size 1024
 ```
 
+CSV corpora (e.g. `docs.csv` with `doc_id,title,body` columns) are also supported:
+
+```bash
+python runner.py --docs-csv docs.csv --out-dir ./data
+```
+
 3. Run evaluation (queries file or query embeddings):
 
 ```bash
 python evaluate.py --queries queries.txt --data-dir ./data --top-k 10
+```
+
+To evaluate with CSV/TSV queries (auto-detected via filename) and optional scored ground-truth (`scoredocs.csv` with `query_id,doc_id,score`):
+
+```bash
+python evaluate.py --queries queries.csv --scoredocs-csv scoredocs.csv --data-dir ./data --top-k 10
 ```
