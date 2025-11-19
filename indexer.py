@@ -22,6 +22,9 @@ except Exception:
 _BITCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
 
 
+_EPS = 1e-12
+
+
 class EmbeddingIndex:
     def __init__(self, data_dir: str, index_type: Literal["standard", "binary"] = "standard", binary_path: Optional[str] = None):
         self.data_dir = Path(data_dir)
@@ -51,7 +54,7 @@ class EmbeddingIndex:
         self._binary_embeddings: Optional[np.memmap] = None
         self._binary_path = Path(binary_path) if binary_path else (self.data_dir / "binary_embeddings.dat")
         self._binary_packed_dim: Optional[int] = self.meta.get("binary_packed_dim")
-        self._binary_bitorder: str = self.meta.get("binary_bitorder", "little")
+        self._binary_bitorder: str = self.meta.get("binary_bitorder", "little") or "little"
 
         ids_path = self.data_dir / "ids.txt"
         if ids_path.exists():
@@ -77,35 +80,10 @@ class EmbeddingIndex:
         query_emb shape: (D,) or (B, D)
         If batch, returns results for each query as a list of lists.
         """
-        q = np.asarray(query_emb)
+        q, is_batch = self._prepare_queries(query_emb)
         if self._use_binary:
-            if q.ndim == 1:
-                return self._search_binary_single(q, top_k)
-            if q.ndim == 2:
-                return [self._search_binary_single(qq, top_k) for qq in q]
-            raise ValueError("query_emb must be 1D or 2D array")
-
-        if q.ndim == 1:
-            # single query
-            if _HAS_TORCH and self._torch_cache is not None:
-                return self._search_torch_single(q, top_k)
-            else:
-                return self._search_numpy_single(q, top_k)
-        elif q.ndim == 2:
-            results = []
-            if _HAS_TORCH:
-                # if a torch cache exists, prefer chunked GPU batched matmul; else use streaming per-query
-                if self._torch_cache is not None:
-                    return self._search_torch_batch(q, top_k)
-                else:
-                    # fallback: perform per-query streaming torch on available device
-                    return [self._search_torch_stream_single(qq, top_k) for qq in q]
-            else:
-                for qq in q:
-                    results.append(self._search_numpy_single(qq, top_k))
-                return results
-        else:
-            raise ValueError("query_emb must be 1D or 2D array")
+            return self._search_binary(q, top_k, is_batch)
+        return self._search_dense(q, top_k, is_batch)
 
     # ------------------------------------------------------------------
     # Dense search helpers
@@ -113,7 +91,8 @@ class EmbeddingIndex:
     def preload_numpy(self) -> None:
         """Load the full embeddings into a contiguous numpy array (RAM)."""
         if self._cache is None:
-            self._cache = np.array(self.embeddings, copy=True)
+            dense = np.array(self.embeddings, dtype=np.float32, copy=True)
+            self._cache = self._normalize_matrix(dense)
 
     def preload_torch(self, device: Optional[str] = None, dtype: Optional[str] = None) -> None:
         """Load the full embeddings into a torch tensor cache on the given device.
@@ -133,18 +112,44 @@ class EmbeddingIndex:
             t = t.to(getattr(torch, dtype))
         self._torch_cache = t.to(dev)
 
+    def _prepare_queries(self, query_emb: np.ndarray) -> Tuple[np.ndarray, bool]:
+        q = np.asarray(query_emb, dtype=np.float32)
+        if q.ndim == 1:
+            return self._normalize_vector(q), False
+        if q.ndim == 2:
+            return self._normalize_matrix(q), True
+        raise ValueError("query_emb must be 1D or 2D array")
+
+    def _search_dense(self, q: np.ndarray, top_k: int, is_batch: bool):
+        if not is_batch:
+            if _HAS_TORCH and self._torch_cache is not None:
+                return self._search_torch_single(q, top_k)
+            return self._search_numpy_single(q, top_k)
+
+        if _HAS_TORCH:
+            if self._torch_cache is not None:
+                return self._search_torch_batch(q, top_k)
+            # fallback: stream each query through GPU when cache not available
+            return [self._search_torch_stream_single(qq, top_k) for qq in q]
+
+        return [self._search_numpy_single(qq, top_k) for qq in q]
+
+    def _search_binary(self, q: np.ndarray, top_k: int, is_batch: bool):
+        if not is_batch:
+            return self._search_binary_single(q, top_k)
+        return [self._search_binary_single(qq, top_k) for qq in q]
+
     def _search_numpy_single(self, q: np.ndarray, top_k: int) -> List[Tuple[int, float]]:
-        q = q.astype(self.embeddings.dtype)
         if self._cache is not None:
             scores = np.dot(self._cache, q)
         else:
             # stream in chunks to avoid allocating full dense array
             N, D = self.embeddings.shape
             chunk = max(1_000_00, 1024)  # ~100k by default, tuned for memory vs throughput
-            scores = np.empty(N, dtype=self.embeddings.dtype)
+            scores = np.empty(N, dtype=np.float32)
             for start in range(0, N, chunk):
                 end = min(N, start + chunk)
-                block = np.asarray(self.embeddings[start:end])
+                block = self._load_normalized_block(start, end)
                 scores[start:end] = np.dot(block, q)
 
         if top_k >= len(scores):
@@ -156,7 +161,7 @@ class EmbeddingIndex:
 
     def _search_torch_single(self, q: np.ndarray, top_k: int) -> List[Tuple[int, float]]:
         # q is numpy; convert and move to device of torch cache
-        tq = torch.from_numpy(q.astype(self.embeddings.dtype))
+        tq = torch.from_numpy(q.astype(np.float32, copy=False))
         device = self._torch_cache.device
         tq = tq.to(device)
         scores = torch.mv(self._torch_cache, tq)
@@ -170,7 +175,7 @@ class EmbeddingIndex:
         return [(int(i), float(scores_np[i])) for i in idx]
 
     def _search_torch_batch(self, q_batch: np.ndarray, top_k: int) -> List[List[Tuple[int, float]]]:
-        tq = torch.from_numpy(q_batch.astype(self.embeddings.dtype))
+        tq = torch.from_numpy(q_batch.astype(np.float32, copy=False))
         device = self._torch_cache.device
         tq = tq.to(device)
         # scores: (B, N) = tq @ embeddings.T
@@ -213,12 +218,12 @@ class EmbeddingIndex:
         if not _HAS_TORCH:
             raise RuntimeError("PyTorch is not available")
         dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        tq = torch.from_numpy(q.astype(self.embeddings.dtype)).to(dev)
+        tq = torch.from_numpy(q.astype(np.float32, copy=False)).to(dev)
         N, D = self.embeddings.shape
-        scores = np.empty(N, dtype=self.embeddings.dtype)
+        scores = np.empty(N, dtype=np.float32)
         for start in range(0, N, chunk):
             end = min(N, start + chunk)
-            block = np.asarray(self.embeddings[start:end])
+            block = self._load_normalized_block(start, end)
             tb = torch.from_numpy(block).to(dev)
             # (C, D) @ (D,) -> (C,)
             sb = torch.mv(tb, tq)
@@ -239,13 +244,11 @@ class EmbeddingIndex:
             return
         packed_dim = self._binary_packed_dim
         if packed_dim is None:
-            raise FileNotFoundError(
-                "Binary index metadata missing. Run build_binary_index() first to create binary embeddings."
-            )
+            packed_dim = (self.meta["dim"] + 7) // 8
+            self._binary_packed_dim = packed_dim
         if not self._binary_path.exists():
-            raise FileNotFoundError(
-                f"Binary embeddings file {self._binary_path} not found. Run build_binary_index() to generate it."
-            )
+            # lazily build the binary index from the dense embeddings
+            self.build_binary_index(overwrite=True)
         self._binary_embeddings = np.memmap(
             str(self._binary_path),
             dtype=np.uint8,
@@ -256,7 +259,8 @@ class EmbeddingIndex:
     def _pack_bits(self, vec: np.ndarray) -> np.ndarray:
         if self._binary_packed_dim is None:
             raise RuntimeError("Binary index metadata unavailable; run build_binary_index first.")
-        bits = np.packbits(vec >= 0, axis=-1, bitorder=self._binary_bitorder)
+        normalized = self._normalize_vector(vec)
+        bits = np.packbits(normalized >= 0, axis=-1, bitorder=self._binary_bitorder)
         if bits.shape[0] == self._binary_packed_dim:
             return bits.astype(np.uint8, copy=False)
         padded = np.zeros(self._binary_packed_dim, dtype=np.uint8)
@@ -292,21 +296,10 @@ class EmbeddingIndex:
             raise FileExistsError(f"{out_path} already exists. Pass overwrite=True to rebuild.")
 
         print(f"Building binary index at {out_path} (packed bytes per vec={packed_dim})")
-        bin_map = np.memmap(str(out_path), dtype=np.uint8, mode="w+", shape=(self.meta["num"], packed_dim))
-        for start in range(0, self.meta["num"], chunk_size):
-            end = min(self.meta["num"], start + chunk_size)
-            block = np.asarray(self.embeddings[start:end])
-            bits = np.packbits(block >= 0, axis=1, bitorder="little")
-            if bits.shape[1] < packed_dim:
-                padded = np.zeros((bits.shape[0], packed_dim), dtype=np.uint8)
-                padded[:, :bits.shape[1]] = bits
-                bits = padded
-            bin_map[start:end] = bits.astype(np.uint8)
-        bin_map.flush()
-        del bin_map
+        self._write_binary_embeddings(out_path, packed_dim, chunk_size)
 
         self.meta["binary_packed_dim"] = packed_dim
-        self.meta["binary_bitorder"] = "little"
+        self.meta["binary_bitorder"] = self._binary_bitorder
         self.meta["binary_file"] = os.path.basename(str(out_path))
         with open(self.meta_path, "w", encoding="utf-8") as f:
             json.dump(self.meta, f, indent=2)
@@ -314,12 +307,48 @@ class EmbeddingIndex:
 
         # reload metadata + binary map if we intend to use it immediately
         self._binary_packed_dim = packed_dim
-        self._binary_bitorder = "little"
+        self._binary_bitorder = self.meta["binary_bitorder"]
         if self._use_binary:
             self._binary_embeddings = np.memmap(
                 str(out_path), dtype=np.uint8, mode="r", shape=(self.meta["num"], packed_dim)
             )
         return out_path
+
+    def _write_binary_embeddings(self, out_path: Path, packed_dim: int, chunk_size: int) -> None:
+        self._binary_bitorder = self._binary_bitorder or "little"
+        bin_map = np.memmap(str(out_path), dtype=np.uint8, mode="w+", shape=(self.meta["num"], packed_dim))
+        for start in range(0, self.meta["num"], chunk_size):
+            end = min(self.meta["num"], start + chunk_size)
+            block = self._load_normalized_block(start, end)
+            bits = np.packbits(block >= 0, axis=1, bitorder=self._binary_bitorder)
+            if bits.shape[1] < packed_dim:
+                padded = np.zeros((bits.shape[0], packed_dim), dtype=np.uint8)
+                padded[:, :bits.shape[1]] = bits
+                bits = padded
+            bin_map[start:end] = bits.astype(np.uint8, copy=False)
+        bin_map.flush()
+        del bin_map
+
+    def _load_normalized_block(self, start: int, end: int) -> np.ndarray:
+        block = np.array(self.embeddings[start:end], dtype=np.float32, copy=True)
+        if block.size == 0:
+            return block
+        return self._normalize_matrix(block)
+
+    def _normalize_vector(self, vec: np.ndarray) -> np.ndarray:
+        vec = vec.astype(np.float32, copy=False)
+        norm = np.linalg.norm(vec)
+        if norm <= _EPS:
+            return vec
+        return vec / norm
+
+    def _normalize_matrix(self, mat: np.ndarray) -> np.ndarray:
+        if mat.ndim != 2:
+            raise ValueError("Expected 2D array for normalization")
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms = np.clip(norms, _EPS, None)
+        mat /= norms
+        return mat
 
     # ------------------------------------------------------------------
     # Placeholder future quantizers
