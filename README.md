@@ -45,3 +45,10 @@ To evaluate with CSV/TSV queries (auto-detected via filename) and optional score
 ```bash
 python evaluate.py --queries queries.csv --scoredocs-csv scoredocs.csv --data-dir ./data --top-k 10
 ```
+
+4. (Optional) Build and search with binary quantized embeddings:
+
+```bash
+python indexer.py --data-dir ./data --build-binary
+python evaluate.py --queries queries.csv --data-dir ./data --index-type binary
+```
