@@ -16,13 +16,11 @@ This version fixes:
 import argparse
 import csv
 import json
-import os
 import time
 from pathlib import Path
 from typing import List, Tuple
 
 import numpy as np
-from tqdm import tqdm
 
 from indexer import EmbeddingIndex
 
@@ -30,6 +28,7 @@ from indexer import EmbeddingIndex
 # -------------------------------------------------------------------------
 # Ground truth loaders
 # -------------------------------------------------------------------------
+
 
 def load_ground_truth(path: str) -> dict:
     gt = {}
@@ -75,6 +74,7 @@ def load_scoredocs_truth(path: str, limit: int | None = None) -> dict:
 # Metrics
 # -------------------------------------------------------------------------
 
+
 def compute_metrics(retrieved: dict, qids: List[str], gt: dict) -> dict:
     total = len(qids)
     correct_at_1 = 0
@@ -107,6 +107,7 @@ def compute_metrics(retrieved: dict, qids: List[str], gt: dict) -> dict:
 # -------------------------------------------------------------------------
 # Query file loaders
 # -------------------------------------------------------------------------
+
 
 def load_queries_from_file(path: str) -> Tuple[List[str], List[str]]:
     suffix = Path(path).suffix.lower()
@@ -155,6 +156,7 @@ def _load_queries_lines(path: str) -> Tuple[List[str], List[str]]:
 # Load saved query embeddings
 # -------------------------------------------------------------------------
 
+
 def load_saved_query_embeddings(data_dir: str):
     data_dir = Path(data_dir)
     emb_path = data_dir / "query_embeddings.dat"
@@ -185,6 +187,7 @@ def load_saved_query_embeddings(data_dir: str):
 # MAIN
 # -------------------------------------------------------------------------
 
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--queries", help="Query file if not loading embeddings.")
@@ -194,10 +197,15 @@ def main():
     parser.add_argument("--scoredocs-limit", type=int, default=1)
     parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--index-type", choices=["standard", "binary"], default="standard")
+    parser.add_argument(
+        "--index-type", choices=["standard", "binary"], default="standard"
+    )
     parser.add_argument("--save-query-embeddings", action="store_true")
-    parser.add_argument("--load-query-embeddings", action="store_true",
-                        help="Use previously saved query embeddings instead of recomputing.")
+    parser.add_argument(
+        "--load-query-embeddings",
+        action="store_true",
+        help="Use previously saved query embeddings instead of recomputing.",
+    )
     args = parser.parse_args()
 
     index = EmbeddingIndex(args.data_dir, index_type=args.index_type)
@@ -210,13 +218,18 @@ def main():
         qids, q_embs_all = load_saved_query_embeddings(args.data_dir)
     else:
         if not args.queries:
-            raise SystemExit("Must provide --queries if not using --load-query-embeddings")
+            raise SystemExit(
+                "Must provide --queries if not using --load-query-embeddings"
+            )
 
         qids, q_texts = load_queries_from_file(args.queries)
 
         from sentence_transformers import SentenceTransformer
         import torch
-        model_name = index.meta.get("model", "sentence-transformers/msmarco-distilbert-dot-v5")
+
+        model_name = index.meta.get(
+            "model", "sentence-transformers/msmarco-distilbert-dot-v5"
+        )
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model = SentenceTransformer(model_name, device=device)
 
@@ -230,8 +243,9 @@ def main():
             qmeta_path = Path(args.data_dir) / "query_meta.json"
             qmap_path = Path(args.data_dir) / "query_index_mapping.json"
 
-            qemb = np.memmap(qemb_path, dtype="float32", mode="w+",
-                             shape=(len(qids), qD))
+            qemb = np.memmap(
+                qemb_path, dtype="float32", mode="w+", shape=(len(qids), qD)
+            )
             query_map = {}
 
         q_embs_all = []  # for batching
@@ -248,14 +262,16 @@ def main():
         #   SEARCH ONLY — no embedding needed
         # ---------------------------------------------------------
         for i in range(0, len(qids), args.batch_size):
-            batch_embs = q_embs_all[i:i + args.batch_size]
-            ids_batch = qids[i:i + args.batch_size]
+            batch_embs = q_embs_all[i : i + args.batch_size]
+            ids_batch = qids[i : i + args.batch_size]
 
             t = time.time()
             results = index.search(batch_embs, top_k=args.top_k)
             search_t = time.time() - t
 
-            latencies.append({"encode": 0.0, "search": search_t, "batch_size": len(batch_embs)})
+            latencies.append(
+                {"encode": 0.0, "search": search_t, "batch_size": len(batch_embs)}
+            )
 
             # map doc_index → doc_id (FIX)
             for offset, r in enumerate(results):
@@ -269,8 +285,8 @@ def main():
         row_cursor = 0
 
         for i in range(0, len(q_texts), args.batch_size):
-            batch = q_texts[i:i + args.batch_size]
-            ids_batch = qids[i:i + args.batch_size]
+            batch = q_texts[i : i + args.batch_size]
+            ids_batch = qids[i : i + args.batch_size]
 
             # embedding step
             t0 = time.time()
@@ -279,7 +295,7 @@ def main():
 
             # save embeddings
             if args.save_query_embeddings:
-                qemb[row_cursor:row_cursor + len(batch)] = q_embs
+                qemb[row_cursor : row_cursor + len(batch)] = q_embs
                 for j, qid in enumerate(ids_batch):
                     query_map[qid] = row_cursor + j
                 row_cursor += len(batch)
@@ -288,7 +304,9 @@ def main():
             t1 = time.time()
             results = index.search(q_embs, top_k=args.top_k)
             search_t = time.time() - t1
-            latencies.append({"encode": encode_t, "search": search_t, "batch_size": len(batch)})
+            latencies.append(
+                {"encode": encode_t, "search": search_t, "batch_size": len(batch)}
+            )
 
             for offset, r in enumerate(results):
                 qid = ids_batch[offset]
@@ -303,12 +321,16 @@ def main():
                     f.write(qid + "\n")
 
             with open(qmeta_path, "w") as f:
-                json.dump({
-                    "model": model_name,
-                    "shape": [len(qids), qD],
-                    "dtype": "float32",
-                    "file": qemb_path.name
-                }, f, indent=2)
+                json.dump(
+                    {
+                        "model": model_name,
+                        "shape": [len(qids), qD],
+                        "dtype": "float32",
+                        "file": qemb_path.name,
+                    },
+                    f,
+                    indent=2,
+                )
 
             with open(qmap_path, "w") as f:
                 json.dump(query_map, f, indent=2)
@@ -326,13 +348,18 @@ def main():
 
     metrics = compute_metrics(retrieved_all, qids, gt)
 
-    print(json.dumps({
-        "metrics": metrics,
-        "latencies": latencies,
-        "e2e_seconds": e2e,
-        "num_queries": len(qids),
-        "top_k": args.top_k
-    }, indent=2))
+    print(
+        json.dumps(
+            {
+                "metrics": metrics,
+                "latencies": latencies,
+                "e2e_seconds": e2e,
+                "num_queries": len(qids),
+                "top_k": args.top_k,
+            },
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

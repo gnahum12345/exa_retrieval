@@ -3,6 +3,7 @@ import csv
 import ir_datasets
 from tqdm import tqdm
 
+
 def download_msmarco_document_csv(target_dir: str, subset: str = "msmarco-document"):
     """
     Downloads MSMARCO-Document and writes it to a CSV file, creating subdirectories
@@ -11,7 +12,7 @@ def download_msmarco_document_csv(target_dir: str, subset: str = "msmarco-docume
     dataset = ir_datasets.load(subset)
 
     # Split subset path, e.g., "msmarco-document/train" → ["msmarco-document", "train"]
-    parts = subset.split('/')
+    parts = subset.split("/")
 
     # Output directory: target_dir + all subset components except the final file
     # Example: /workspace/out/msmarco-document/train
@@ -30,15 +31,14 @@ def download_msmarco_document_csv(target_dir: str, subset: str = "msmarco-docume
         writer = csv.writer(f)
         writer.writerow(["doc_id", "url", "title", "body"])
 
-        for doc in tqdm(dataset.docs_iter(), total=total_docs, desc=f"Processing {subset}"):
+        for doc in tqdm(
+            dataset.docs_iter(), total=total_docs, desc=f"Processing {subset}"
+        ):
             writer.writerow([doc.doc_id, doc.url, doc.title, doc.body])
 
     print("Done:", out_path)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     # Example
-    download_msmarco_document_csv(
-        '/workspace/msmarco-output',
-        'msmarco-document/train'
-    )
+    download_msmarco_document_csv("/workspace/msmarco-output", "msmarco-document/train")

@@ -4,6 +4,7 @@ Provides a simple EmbeddingIndex that loads numpy memmap embeddings and performs
 exhaustive dot-product nearest neighbor search. Also supports optional binary
 quantization for approximate retrieval using sign bits.
 """
+
 from __future__ import annotations
 
 from typing import List, Tuple, Optional, Literal
@@ -26,7 +27,12 @@ _EPS = 1e-12
 
 
 class EmbeddingIndex:
-    def __init__(self, data_dir: str, index_type: Literal["standard", "binary"] = "standard", binary_path: Optional[str] = None):
+    def __init__(
+        self,
+        data_dir: str,
+        index_type: Literal["standard", "binary"] = "standard",
+        binary_path: Optional[str] = None,
+    ):
         self.data_dir = Path(data_dir)
         self.meta_path = self.data_dir / "meta.json"
         if not self.meta_path.exists():
@@ -52,9 +58,15 @@ class EmbeddingIndex:
             raise ValueError(f"Unsupported index_type: {index_type}")
         self._use_binary = index_type == "binary"
         self._binary_embeddings: Optional[np.memmap] = None
-        self._binary_path = Path(binary_path) if binary_path else (self.data_dir / "binary_embeddings.dat")
+        self._binary_path = (
+            Path(binary_path)
+            if binary_path
+            else (self.data_dir / "binary_embeddings.dat")
+        )
         self._binary_packed_dim: Optional[int] = self.meta.get("binary_packed_dim")
-        self._binary_bitorder: str = self.meta.get("binary_bitorder", "little") or "little"
+        self._binary_bitorder: str = (
+            self.meta.get("binary_bitorder", "little") or "little"
+        )
 
         ids_path = self.data_dir / "ids.txt"
         if ids_path.exists():
@@ -94,7 +106,9 @@ class EmbeddingIndex:
             dense = np.array(self.embeddings, dtype=np.float32, copy=True)
             self._cache = self._normalize_matrix(dense)
 
-    def preload_torch(self, device: Optional[str] = None, dtype: Optional[str] = None) -> None:
+    def preload_torch(
+        self, device: Optional[str] = None, dtype: Optional[str] = None
+    ) -> None:
         """Load the full embeddings into a torch tensor cache on the given device.
 
         device: 'cuda' or 'cpu' or None (auto-detect). dtype: torch dtype name or None.
@@ -139,13 +153,17 @@ class EmbeddingIndex:
             return self._search_binary_single(q, top_k)
         return [self._search_binary_single(qq, top_k) for qq in q]
 
-    def _search_numpy_single(self, q: np.ndarray, top_k: int) -> List[Tuple[int, float]]:
+    def _search_numpy_single(
+        self, q: np.ndarray, top_k: int
+    ) -> List[Tuple[int, float]]:
         if self._cache is not None:
             scores = np.dot(self._cache, q)
         else:
             # stream in chunks to avoid allocating full dense array
             N, D = self.embeddings.shape
-            chunk = max(1_000_00, 1024)  # ~100k by default, tuned for memory vs throughput
+            chunk = max(
+                1_000_00, 1024
+            )  # ~100k by default, tuned for memory vs throughput
             scores = np.empty(N, dtype=np.float32)
             for start in range(0, N, chunk):
                 end = min(N, start + chunk)
@@ -159,7 +177,9 @@ class EmbeddingIndex:
             idx = idx[np.argsort(-scores[idx])]
         return [(int(i), float(scores[i])) for i in idx]
 
-    def _search_torch_single(self, q: np.ndarray, top_k: int) -> List[Tuple[int, float]]:
+    def _search_torch_single(
+        self, q: np.ndarray, top_k: int
+    ) -> List[Tuple[int, float]]:
         # q is numpy; convert and move to device of torch cache
         tq = torch.from_numpy(q.astype(np.float32, copy=False))
         device = self._torch_cache.device
@@ -174,7 +194,9 @@ class EmbeddingIndex:
             idx = idx[np.argsort(-scores_np[idx])]
         return [(int(i), float(scores_np[i])) for i in idx]
 
-    def _search_torch_batch(self, q_batch: np.ndarray, top_k: int) -> List[List[Tuple[int, float]]]:
+    def _search_torch_batch(
+        self, q_batch: np.ndarray, top_k: int
+    ) -> List[List[Tuple[int, float]]]:
         tq = torch.from_numpy(q_batch.astype(np.float32, copy=False))
         device = self._torch_cache.device
         tq = tq.to(device)
@@ -195,7 +217,9 @@ class EmbeddingIndex:
                 if start == 0:
                     batch_results[i] = list(zip(range(start, end), scores_block_cpu[i]))
                 else:
-                    batch_results[i].extend(list(zip(range(start, end), scores_block_cpu[i])))
+                    batch_results[i].extend(
+                        list(zip(range(start, end), scores_block_cpu[i]))
+                    )
 
         # now select top_k per query
         final_results: List[List[Tuple[int, float]]] = []
@@ -210,7 +234,13 @@ class EmbeddingIndex:
             final_results.append([(int(int(idxs[o])), float(scores[o])) for o in order])
         return final_results
 
-    def _search_torch_stream_single(self, q: np.ndarray, top_k: int, device: Optional[str] = None, chunk: int = 100_000) -> List[Tuple[int, float]]:
+    def _search_torch_stream_single(
+        self,
+        q: np.ndarray,
+        top_k: int,
+        device: Optional[str] = None,
+        chunk: int = 100_000,
+    ) -> List[Tuple[int, float]]:
         """Stream memmap blocks to a torch device in chunks and compute dot products.
 
         This allows running searches on GPU without preloading the entire index to GPU memory.
@@ -258,16 +288,20 @@ class EmbeddingIndex:
 
     def _pack_bits(self, vec: np.ndarray) -> np.ndarray:
         if self._binary_packed_dim is None:
-            raise RuntimeError("Binary index metadata unavailable; run build_binary_index first.")
+            raise RuntimeError(
+                "Binary index metadata unavailable; run build_binary_index first."
+            )
         normalized = self._normalize_vector(vec)
         bits = np.packbits(normalized >= 0, axis=-1, bitorder=self._binary_bitorder)
         if bits.shape[0] == self._binary_packed_dim:
             return bits.astype(np.uint8, copy=False)
         padded = np.zeros(self._binary_packed_dim, dtype=np.uint8)
-        padded[:bits.shape[0]] = bits
+        padded[: bits.shape[0]] = bits
         return padded
 
-    def _search_binary_single(self, q: np.ndarray, top_k: int) -> List[Tuple[int, float]]:
+    def _search_binary_single(
+        self, q: np.ndarray, top_k: int
+    ) -> List[Tuple[int, float]]:
         self._ensure_binary_embeddings()
         q_bits = self._pack_bits(q)
         total = self.meta["num"]
@@ -288,14 +322,20 @@ class EmbeddingIndex:
             idx = idx[np.argsort(-scores[idx])]
         return [(int(i), float(scores[i])) for i in idx]
 
-    def build_binary_index(self, overwrite: bool = False, chunk_size: int = 50_000) -> Path:
+    def build_binary_index(
+        self, overwrite: bool = False, chunk_size: int = 50_000
+    ) -> Path:
         """Create or overwrite binary quantized embeddings using vector sign bits."""
         packed_dim = (self.meta["dim"] + 7) // 8
         out_path = self._binary_path
         if out_path.exists() and not overwrite:
-            raise FileExistsError(f"{out_path} already exists. Pass overwrite=True to rebuild.")
+            raise FileExistsError(
+                f"{out_path} already exists. Pass overwrite=True to rebuild."
+            )
 
-        print(f"Building binary index at {out_path} (packed bytes per vec={packed_dim})")
+        print(
+            f"Building binary index at {out_path} (packed bytes per vec={packed_dim})"
+        )
         self._write_binary_embeddings(out_path, packed_dim, chunk_size)
 
         self.meta["binary_packed_dim"] = packed_dim
@@ -310,20 +350,30 @@ class EmbeddingIndex:
         self._binary_bitorder = self.meta["binary_bitorder"]
         if self._use_binary:
             self._binary_embeddings = np.memmap(
-                str(out_path), dtype=np.uint8, mode="r", shape=(self.meta["num"], packed_dim)
+                str(out_path),
+                dtype=np.uint8,
+                mode="r",
+                shape=(self.meta["num"], packed_dim),
             )
         return out_path
 
-    def _write_binary_embeddings(self, out_path: Path, packed_dim: int, chunk_size: int) -> None:
+    def _write_binary_embeddings(
+        self, out_path: Path, packed_dim: int, chunk_size: int
+    ) -> None:
         self._binary_bitorder = self._binary_bitorder or "little"
-        bin_map = np.memmap(str(out_path), dtype=np.uint8, mode="w+", shape=(self.meta["num"], packed_dim))
+        bin_map = np.memmap(
+            str(out_path),
+            dtype=np.uint8,
+            mode="w+",
+            shape=(self.meta["num"], packed_dim),
+        )
         for start in range(0, self.meta["num"], chunk_size):
             end = min(self.meta["num"], start + chunk_size)
             block = self._load_normalized_block(start, end)
             bits = np.packbits(block >= 0, axis=1, bitorder=self._binary_bitorder)
             if bits.shape[1] < packed_dim:
                 padded = np.zeros((bits.shape[0], packed_dim), dtype=np.uint8)
-                padded[:, :bits.shape[1]] = bits
+                padded[:, : bits.shape[1]] = bits
                 bits = padded
             bin_map[start:end] = bits.astype(np.uint8, copy=False)
         bin_map.flush()
@@ -363,11 +413,24 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Embedding index helper utilities.")
     parser.add_argument("--data-dir", required=True)
-    parser.add_argument("--query", help="Optional query text embedding file (npz) for quick search demo.")
+    parser.add_argument(
+        "--query",
+        help="Optional query text embedding file (npz) for quick search demo.",
+    )
     parser.add_argument("--top-k", type=int, default=10)
-    parser.add_argument("--build-binary", action="store_true", help="Build binary quantized embeddings.")
-    parser.add_argument("--overwrite-binary", action="store_true", help="Overwrite existing binary embeddings.")
-    parser.add_argument("--use-binary", action="store_true", help="Use binary search backend for queries.")
+    parser.add_argument(
+        "--build-binary", action="store_true", help="Build binary quantized embeddings."
+    )
+    parser.add_argument(
+        "--overwrite-binary",
+        action="store_true",
+        help="Overwrite existing binary embeddings.",
+    )
+    parser.add_argument(
+        "--use-binary",
+        action="store_true",
+        help="Use binary search backend for queries.",
+    )
     args = parser.parse_args()
 
     index = EmbeddingIndex(args.data_dir, use_binary=args.use_binary)
@@ -375,4 +438,6 @@ if __name__ == "__main__":
         index.build_binary_index(overwrite=args.overwrite_binary)
 
     if args.query:
-        raise SystemExit("Direct CLI querying is not implemented; use evaluate.py instead.")
+        raise SystemExit(
+            "Direct CLI querying is not implemented; use evaluate.py instead."
+        )

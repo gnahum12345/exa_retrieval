@@ -15,12 +15,11 @@ Features:
 """
 
 import argparse
-import csv
 import json
 import os
 import time
 from pathlib import Path
-from typing import Callable, Iterator, List, Tuple, Dict, Any
+from typing import Callable, Iterator, List, Tuple, Dict
 import concurrent.futures as futures
 
 import torch
@@ -34,6 +33,7 @@ from sentence_transformers import SentenceTransformer
 # Helpers
 # ==========================================================
 
+
 def ensure_dir(path: str):
     Path(path).mkdir(parents=True, exist_ok=True)
 
@@ -45,6 +45,7 @@ DocIterFactory = Callable[[], DocIter]
 # ==========================================================
 # Input Builders
 # ==========================================================
+
 
 def _build_line_source(path: str) -> Tuple[int, List[str], DocIterFactory, dict]:
     print("Counting documents...")
@@ -68,7 +69,9 @@ def _build_line_source(path: str) -> Tuple[int, List[str], DocIterFactory, dict]
     return total, probe, iterator, {"source_type": "line_file", "source_path": path}
 
 
-def _build_file_list_source(list_path: str) -> Tuple[int, List[str], DocIterFactory, dict]:
+def _build_file_list_source(
+    list_path: str,
+) -> Tuple[int, List[str], DocIterFactory, dict]:
     with open(list_path, "r", encoding="utf-8") as f:
         file_paths = [x.strip() for x in f if x.strip()]
 
@@ -86,11 +89,17 @@ def _build_file_list_source(list_path: str) -> Tuple[int, List[str], DocIterFact
                 text = pf.read().strip()
             yield text, os.path.basename(path)
 
-    return total, probe, iterator, {"source_type": "file_list", "source_path": list_path}
+    return (
+        total,
+        probe,
+        iterator,
+        {"source_type": "file_list", "source_path": list_path},
+    )
 
 
-def _build_docs_csv_source(path: str, batch_size: int = 100_000
-                           ) -> Tuple[int, List[str], DocIterFactory, Dict]:
+def _build_docs_csv_source(
+    path: str, batch_size: int = 100_000
+) -> Tuple[int, List[str], DocIterFactory, Dict]:
     """
     Streaming CSV reader using Polars
     """
@@ -99,12 +108,14 @@ def _build_docs_csv_source(path: str, batch_size: int = 100_000
     lf = pl.scan_csv(path)
     columns = lf.columns
 
-    lf_text = lf.with_columns([
-        pl.col("doc_id").cast(str),
-        pl.col("title").fill_null("").cast(str),
-        pl.col("body").fill_null("").cast(str),
-        pl.col("url").fill_null("").cast(str),
-    ]).select(["doc_id", "title", "body", "url"])
+    lf_text = lf.with_columns(
+        [
+            pl.col("doc_id").cast(str),
+            pl.col("title").fill_null("").cast(str),
+            pl.col("body").fill_null("").cast(str),
+            pl.col("url").fill_null("").cast(str),
+        ]
+    ).select(["doc_id", "title", "body", "url"])
 
     total = 0
     probe = []
@@ -127,18 +138,26 @@ def _build_docs_csv_source(path: str, batch_size: int = 100_000
                 text = f"{row['title']}\n{row['body']}\n{row['url']}".strip()
                 yield text, row["doc_id"]
 
-    return total, probe, iterator, {
-        "source_type": "docs_csv",
-        "source_path": path,
-        "columns": columns,
-    }
+    return (
+        total,
+        probe,
+        iterator,
+        {
+            "source_type": "docs_csv",
+            "source_path": path,
+            "columns": columns,
+        },
+    )
 
 
 # ==========================================================
 # Dynamic Token Batch Sizing
 # ==========================================================
 
-def estimate_optimal_batch_size(tokenizer, sample_texts: List[str], target_tokens: int = 2_000_000):
+
+def estimate_optimal_batch_size(
+    tokenizer, sample_texts: List[str], target_tokens: int = 2_000_000
+):
     """
     For H100: ~2M tokens per batch = strong throughput sweet spot
     """
@@ -157,6 +176,7 @@ def estimate_optimal_batch_size(tokenizer, sample_texts: List[str], target_token
 # Tokenization Worker
 # ==========================================================
 
+
 def tokenize_batch(tokenizer, texts: List[str]):
     return tokenizer(texts, padding=True, truncation=True, return_tensors="pt")
 
@@ -165,6 +185,7 @@ def tokenize_batch(tokenizer, texts: List[str]):
 # Main
 # ==========================================================
 
+
 def main():
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
@@ -172,7 +193,9 @@ def main():
     group.add_argument("--file-list")
     group.add_argument("--docs-csv")
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--model", default="sentence-transformers/msmarco-distilbert-dot-v5")
+    parser.add_argument(
+        "--model", default="sentence-transformers/msmarco-distilbert-dot-v5"
+    )
     parser.add_argument("--batch-size", type=int, default=0)
     parser.add_argument("--dtype", type=str, default="float32")
     args = parser.parse_args()
@@ -303,14 +326,16 @@ def main():
     # ------------------------------------------------------
     # Metadata
     # ------------------------------------------------------
-    meta.update({
-        "num": total,
-        "dim": D,
-        "model": args.model,
-        "dtype": args.dtype,
-        "batch_size": args.batch_size,
-        "time_seconds": time.time() - t_start,
-    })
+    meta.update(
+        {
+            "num": total,
+            "dim": D,
+            "model": args.model,
+            "dtype": args.dtype,
+            "batch_size": args.batch_size,
+            "time_seconds": time.time() - t_start,
+        }
+    )
 
     with open(os.path.join(args.out_dir, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
