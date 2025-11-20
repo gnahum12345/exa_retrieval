@@ -1,1067 +1,1045 @@
-"""Embedding index utilities with unified quantization backends.
+#!/usr/bin/env python3
+"""
+High-Performance Hamming Index
+------------------------------------
 
-Provides a single EmbeddingIndex that supports:
-- Dense search (CPU/GPU)
-- Simple binary quantization
-- RaBitQ (residual-aware binary quantization)
-
-All backends share the same API for seamless switching.
+Features:
+    ✓ GPU-accelerated search (H100/Hopper optimized)
+    ✓ Fully vectorized batch search
+    ✓ CPU fallback uses all cores (220 core optimized)
+    ✓ Memory-mapped binary codes
+    ✓ Fast sign-bit quantization using packbits
+    ✓ Streams DB in large chunks for maximum throughput
 """
 
 from __future__ import annotations
-
-from typing import List, Tuple, Optional, Literal, Dict, Any
-import json
 import numpy as np
-import os
+import json
+import multiprocessing
 from pathlib import Path
-from dataclasses import dataclass, asdict
+from typing import Optional
 import heapq
+
+from joblib import Parallel, delayed
 
 try:
     import torch
+
     _HAS_TORCH = True
 except Exception:
     _HAS_TORCH = False
 
 try:
-    from tqdm import tqdm
     _HAS_TQDM = True
-except ImportError:
+except Exception:
     _HAS_TQDM = False
-    class tqdm:
-        def __init__(self, iterable=None, total=None, desc=None, **kwargs):
-            self.iterable = iterable
-            self.n = 0
-        def __iter__(self):
-            for item in self.iterable:
-                yield item
-                self.n += 1
-        def update(self, n=1):
-            self.n += n
-        def close(self):
-            pass
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
 
+# -----------------------------------------------
+# Precomputed popcount LUT for uint8 (0–255)
+# -----------------------------------------------
 _BITCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-_EPS = 1e-12
+
+
+from dataclasses import dataclass, asdict
 
 
 @dataclass
 class QuantizationConfig:
-    """Configuration for quantization methods."""
-    # Common
-    method: Literal["none", "binary", "rabitq"] = "none"
-    bitorder: str = "little"
-    
-    # RaBitQ specific
-    num_centroids: int = 256
-    use_residual: bool = True
-    train_iterations: int = 20
-    use_gpu: bool = True
-    
-    def to_dict(self) -> dict:
+    method: str = "none"  # "binary" or "rabitq"
+    bitorder: str = "little"  # bit packing order
+    num_centroids: int = 256  # RaBitQ
+    train_iterations: int = 20  # RaBitQ KMeans
+    use_residual: bool = True  # RaBitQ residuals
+    use_gpu: bool = True  # GPU accel where possible
+
+    def to_dict(self):
         return asdict(self)
-    
+
     @classmethod
-    def from_dict(cls, data: dict) -> "QuantizationConfig":
-        return cls(**data)
+    def from_dict(cls, d):
+        return cls(**d)
 
 
-class EmbeddingIndex:
-    """
-    Unified embedding index with multiple backends:
-    - standard: Dense float32/BF16 search (GPU/CPU)
-    - binary: Simple sign-bit quantization
-    - rabitq: Residual-aware binary quantization (trained)
-    """
-    
+_BITCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+
+
+# ============================================================
+# Base class: provides normalization & common query utilities
+# ============================================================
+class EmbeddingIndexBase:
     def __init__(
-        self,
-        data_dir: str,
-        index_type: Literal["standard", "binary", "rabitq"] = "standard",
-        quantization_config: Optional[QuantizationConfig] = None,
+        self, data_dir: str, quant_config: Optional[QuantizationConfig] = None
     ):
         self.data_dir = Path(data_dir)
-        self.index_type = index_type
-        
-        # Load metadata
-        self.meta_path = self.data_dir / "meta.json"
-        if not self.meta_path.exists():
-            raise FileNotFoundError(f"meta.json not found in {data_dir}")
-        
-        with open(self.meta_path, "r", encoding="utf-8") as f:
+
+        # Load meta.json
+        meta_path = self.data_dir / "meta.json"
+        if not meta_path.exists():
+            raise FileNotFoundError(f"Missing meta.json in {data_dir}")
+        with open(meta_path) as f:
             self.meta = json.load(f)
-        
-        # Load embeddings
+
+        # Load dense embeddings (float32 memmap)
+        num = self.meta["num"]
+        dim = self.meta["dim"]
         emb_path = self.data_dir / "embeddings.dat"
-        if not emb_path.exists():
-            raise FileNotFoundError(f"embeddings.dat not found in {data_dir}")
-        
-        dtype = self.meta.get("dtype", "float32")
-        shape = (self.meta["num"], self.meta["dim"])
-        self.embeddings = np.memmap(str(emb_path), dtype=dtype, mode="r", shape=shape)
-        
-        # Dense search caches
-        self._cache: Optional[np.ndarray] = None
-        self._torch_cache: Optional["torch.Tensor"] = None if _HAS_TORCH else None
-        
-        # Load IDs
+
+        self.embeddings = np.memmap(
+            str(emb_path), dtype="float32", mode="r", shape=(num, dim)
+        )
+
+        # Load ids
         ids_path = self.data_dir / "ids.txt"
         if ids_path.exists():
-            with open(ids_path, "r", encoding="utf-8") as f:
-                self.ids = [line.strip() for line in f]
+            with open(ids_path) as f:
+                self.ids = [x.strip() for x in f]
         else:
-            self.ids = [str(i) for i in range(shape[0])]
-        
-        # Quantization config
-        if quantization_config is None:
-            quantization_config = QuantizationConfig(method=index_type)
-        self.quant_config = quantization_config
-        
-        # Quantization-specific state
-        self._quant_dir = self.data_dir / "quantization"
-        self._quant_dir.mkdir(exist_ok=True)
-        
-        # Simple binary
-        self._binary_embeddings: Optional[np.memmap] = None
-        self._binary_packed_dim: Optional[int] = None
-        
-        # RaBitQ
-        self._rabitq_centroids: Optional[np.ndarray] = None
-        self._rabitq_assignments: Optional[np.ndarray] = None
-        self._rabitq_codes: Optional[np.memmap] = None
-        
-        # Auto-load index if it exists
-        if self.index_type in ("binary", "rabitq"):
-            self._try_load_quantization_index()
-    
-    # ================================================================
-    # PUBLIC API - Search
-    # ================================================================
-    
-    def search(
-        self, 
-        query_emb: np.ndarray, 
-        top_k: int = 10,
-        rerank_factor: int = 10,  # Only used for RaBitQ
-    ) -> List[Tuple[str, float]] | List[List[Tuple[str, float]]]:
-        """
-        Search using the configured backend.
-        
-        Args:
-            query_emb: (D,) or (B, D) query embedding(s)
-            top_k: Number of results to return
-            rerank_factor: For RaBitQ, retrieve top_k * rerank_factor then rerank
-        
-        Returns:
-            List of (doc_id, score) tuples, or list of lists for batch queries
-        """
-        q, is_batch = self._prepare_queries(query_emb)
-        
-        if self.index_type == "standard":
-            return self._search_dense(q, top_k, is_batch)
-        elif self.index_type == "binary":
-            return self._search_binary(q, top_k, is_batch)
-        elif self.index_type == "rabitq":
-            return self._search_rabitq(q, top_k, is_batch, rerank_factor)
-        else:
-            raise ValueError(f"Unknown index_type: {self.index_type}")
-    
-    # ================================================================
-    # PUBLIC API - Index Building
-    # ================================================================
-    
-    def build_quantization_index(
-        self,
-        training_queries: Optional[np.ndarray] = None,
-        training_doc_ids: Optional[List[List[int]]] = None,
-        overwrite: bool = False,
-        batch_size: int = 50_000,
-        sample_size: int = 100_000,
-        show_progress: bool = True,
-    ) -> Path:
-        """
-        Build quantization index for binary or RaBitQ.
-        
-        Args:
-            training_queries: Required for RaBitQ, ignored for binary
-            training_doc_ids: Optional relevant docs per query for RaBitQ training
-            overwrite: Whether to overwrite existing index
-            batch_size: Batch size for processing
-            sample_size: Number of docs to sample for RaBitQ training
-            show_progress: Show progress bars
-        
-        Returns:
-            Path to the built index
-        """
-        if self.index_type == "standard":
-            return; 
-            # raise ValueError("No quantization needed for standard index")
-        
-        if self.index_type == "binary":
-            return self._build_binary_index(overwrite, batch_size, show_progress)
-        
-        elif self.index_type == "rabitq":
-            if training_queries is None:
-                raise ValueError("training_queries required for RaBitQ")
-            return self._build_rabitq_index(
-                training_queries,
-                training_doc_ids,
-                overwrite,
-                batch_size,
-                sample_size,
-                show_progress,
+            # fallback: "0", "1", ...
+            self.ids = [str(i) for i in range(num)]
+        self.cfg = quant_config or QuantizationConfig(method="none")
+
+    # --------------------------
+    # Row / vector normalization
+    # --------------------------
+    def _norm_rows(self, X: np.ndarray) -> np.ndarray:
+        norms = np.linalg.norm(X, axis=1, keepdims=True)
+        norms = np.clip(norms, 1e-12, None)
+        return X / norms
+
+    def _norm_vec(self, v: np.ndarray) -> np.ndarray:
+        n = np.linalg.norm(v)
+        if n <= 1e-12:
+            return v
+        return v / n
+
+    # --------------------------
+    # Query prep
+    # --------------------------
+    def _prepare_queries(self, q: np.ndarray):
+        q = np.asarray(q, dtype=np.float32)
+
+        if q.ndim == 1:  # single query
+            return self._norm_vec(q), False
+        if q.ndim == 2:  # batch
+            return self._norm_rows(q), True
+        raise ValueError("query must be 1D or 2D array")
+
+
+# =====================================================================
+#                   OPTIMIZED BINARY HAMMING INDEX
+# =====================================================================
+
+
+# ================================================================
+# FINAL BINARY HAMMING INDEX (H100 optimized)
+# ================================================================
+class EmbeddingIndexBinary(EmbeddingIndexBase):
+    def __init__(self, data_dir: str, quant_config=None):
+        super().__init__(data_dir, quant_config)
+
+        self.quant_dir = self.data_dir / "binary"
+        self.quant_dir.mkdir(exist_ok=True)
+
+        self._bin = None
+        self._packed_dim = None
+        self._gpu_lut = None
+
+        self._try_load()
+
+    # ---------------------------------------------------------------
+    # GPU LUT
+    # ---------------------------------------------------------------
+    def _ensure_gpu_lut(self):
+        if self._gpu_lut is not None:
+            self._gpu_lut = self._gpu_lut.reshape(256).contiguous()
+            return
+
+        if not (_HAS_TORCH and torch.cuda.is_available()):
+            return
+
+        lut = (
+            torch.tensor(
+                [bin(i).count("1") for i in range(256)],
+                dtype=torch.uint8,
+                device="cuda",
             )
-    
-    
-    def preload_numpy(self) -> None:
-        """Load full embeddings into RAM (for dense search)."""
-        if self._cache is None:
-            dense = np.array(self.embeddings, dtype=np.float32, copy=True)
-            self._cache = self._normalize_matrix(dense)
-    
-    
-    def preload_torch(
-        self, 
-        device: Optional[str] = None, 
-        dtype: Optional[str] = None
-    ) -> None:
-        """Load embeddings into PyTorch tensor (for GPU dense search)."""
-        if not _HAS_TORCH:
-            raise RuntimeError("PyTorch is not available")
-        
-        dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        
-        if self._cache is None:
-            self.preload_numpy()
-        
-        t = torch.from_numpy(self._cache)
-        if dtype is not None:
-            t = t.to(getattr(torch, dtype))
-        self._torch_cache = t.to(dev)
-    
-    # ================================================================
-    # DENSE SEARCH (Standard)
-    # ================================================================
-    
-    def _search_dense(self, q: np.ndarray, top_k: int, is_batch: bool):
-        """Dense search dispatcher."""
-        print(f"[search-dense] Using dense search backend: {is_batch=}")
+            .reshape(256)
+            .contiguous()
+        )
+
+        self._gpu_lut = lut
+
+    # ---------------------------------------------------------------
+    # BUILD
+    # ---------------------------------------------------------------
+    def build(self, overwrite=False, batch=500_000):
+        N = self.meta["num"]
+        D = self.meta["dim"]
+        P = (D + 7) // 8
+        out_path = self.quant_dir / "codes.dat"
+
+        if out_path.exists() and not overwrite:
+            raise FileExistsError("Binary index already exists.")
+
+        print(f"[Binary Build] N={N:,}, dim={D}, packed={P}")
+
+        use_gpu = _HAS_TORCH and torch.cuda.is_available()
+
+        if use_gpu:
+            print("[Binary Build] Normalizing DB on GPU…")
+            X_t = torch.from_numpy(np.asarray(self.embeddings, dtype=np.float32)).cuda(
+                non_blocking=True
+            )
+            X_t = torch.nn.functional.normalize(X_t, p=2, dim=1)
+        else:
+            print("[Binary Build] Normalizing DB on CPU…")
+            X_cpu = self._norm_rows(np.array(self.embeddings, copy=True))
+
+        codes = np.memmap(str(out_path), dtype="uint8", mode="w+", shape=(N, P))
+
+        ranges = [(s, min(s + batch, N)) for s in range(0, N, batch)]
+
+        def process(start, end):
+            if use_gpu:
+                blk = X_t[start:end]
+                signs = (blk >= 0).to(torch.uint8).cpu().numpy()
+            else:
+                signs = (X_cpu[start:end] >= 0).astype(np.uint8)
+
+            bits = np.packbits(signs, axis=1, bitorder=self.cfg.bitorder)
+            if bits.shape[1] < P:
+                pad = np.zeros((bits.shape[0], P), dtype=np.uint8)
+                pad[:, : bits.shape[1]] = bits
+                bits = pad
+
+            codes[start:end] = bits
+
+        Parallel(n_jobs=min(220, multiprocessing.cpu_count()), backend="threading")(
+            delayed(process)(s, e) for s, e in ranges
+        )
+
+        codes.flush()
+
+        meta = {"method": "binary", "packed_dim": P, "bitorder": self.cfg.bitorder}
+        with open(self.quant_dir / "meta.json", "w") as f:
+            json.dump(meta, f, indent=2)
+
+        self._try_load()
+        print("[Binary Build] DONE")
+
+    # ---------------------------------------------------------------
+    # SEARCH
+    # ---------------------------------------------------------------
+    def search(self, q, top_k=10):
+        q_norm, is_batch = self._prepare_queries(q)
+        q_bits = np.packbits(
+            (q_norm >= 0).astype(np.uint8), axis=-1, bitorder=self.cfg.bitorder
+        )
+
         if not is_batch:
-            if _HAS_TORCH and self._torch_cache is not None:
-                return self._search_torch_single(q, top_k)
-            return self._search_numpy_single(q, top_k)
-        
-        if _HAS_TORCH and self._torch_cache is not None:
-            print(f"[search-dense] using search torch batch")
-            return self._search_torch_batch(q, top_k)
-        
-        return [self._search_numpy_single(qq, top_k) for qq in q]
-    
-    
-    def _search_numpy_single(self, q: np.ndarray, top_k: int) -> List[Tuple[str, float]]:
-        """Single query numpy search."""
-        if self._cache is not None:
-            scores = np.dot(self._cache, q)
+            return self._search_batch_gpu(q_bits[None, :], top_k)[0]
+
+        if _HAS_TORCH and torch.cuda.is_available():
+            return self._search_batch_gpu(q_bits, top_k)
         else:
-            N, D = self.embeddings.shape
-            chunk = 100_000
-            scores = np.empty(N, dtype=np.float32)
-            for start in range(0, N, chunk):
-                end = min(N, start + chunk)
-                block = self._load_normalized_block(start, end)
-                scores[start:end] = np.dot(block, q)
-        
-        if top_k >= len(scores):
-            idx = np.argsort(-scores)
-        else:
-            idx = np.argpartition(-scores, top_k - 1)[:top_k]
-            idx = idx[np.argsort(-scores[idx])]
-        
-        return [(self.ids[i], float(scores[i])) for i in idx]
-    
-    
-    def _search_torch_single(self, q: np.ndarray, top_k: int) -> List[Tuple[str, float]]:
-        """Single query GPU search."""
-        tq = torch.from_numpy(q.astype(np.float32, copy=False))
-        device = self._torch_cache.device
-        tq = tq.to(device)
-        scores = torch.mv(self._torch_cache, tq)
-        scores_np = scores.cpu().numpy()
-        
-        if top_k >= scores_np.shape[0]:
-            idx = np.argsort(-scores_np)
-        else:
-            idx = np.argpartition(-scores_np, top_k - 1)[:top_k]
-            idx = idx[np.argsort(-scores_np[idx])]
-        
-        return [(self.ids[i], float(scores_np[i])) for i in idx]
-    
-    
+            return self._search_batch_cpu(q_bits, top_k)
 
-    def _search_torch_batch(self, q_batch: np.ndarray, top_k: int):
-        device = self._torch_cache.device
+    # ---------------------------------------------------------------
+    # GPU SEARCH — FINAL OPTIMIZED VERSION
+    # ---------------------------------------------------------------
+    def _search_batch_gpu(self, Q_bits, top_k):
+        self._ensure_gpu_lut()
+        DB = self._bin
+        N = DB.shape[0]
+        D = self.meta["dim"]
+        P = self._packed_dim
 
-        # (B, D)
-        tq = torch.from_numpy(q_batch.astype(np.float32, copy=False)).to(device)
-        B = tq.shape[0]
-        N = self._torch_cache.shape[0]
+        Q_gpu = torch.from_numpy(Q_bits).to(torch.uint8).cuda()
+        B = Q_gpu.shape[0]
 
-        chunk = 1_000_000
+        DOC_CHUNK = 50_000
 
-        # Store partial top-k per query
-        # Each entry: (scores_tensor[B,top_k], indices_tensor[B,top_k])
-        partial_scores = []
-        partial_indices = []
-
-        for start in range(0, N, chunk):
-            end = min(N, start + chunk)
-
-            block = self._torch_cache[start:end]  # (chunk, D)
-
-            # Compute (B, chunk) block of scores
-            scores = tq @ block.t()
-
-            # ---- GPU top-k directly ----
-            # keep only top-k from this chunk
-            vals, idxs = torch.topk(scores, k=top_k, dim=1)
-
-            # convert chunk-local idx -> global idx
-            idxs = idxs + start
-
-            partial_scores.append(vals)
-            partial_indices.append(idxs)
-
-            print(f"[search-dense-torch-batch] completed chunk {start} → {end}", end="\r")
-
-        # Now merge all partial top-k lists
-        # Concatenate all chunk-level results: shape becomes (B, num_chunks * top_k)
-        all_scores = torch.cat(partial_scores, dim=1)
-        all_indices = torch.cat(partial_indices, dim=1)
-
-        # Final global top-k
-        final_vals, final_idxs = torch.topk(all_scores, k=top_k, dim=1)
-
-        # Map final_idxs into global indices
-        final_doc_indices = torch.gather(all_indices, 1, final_idxs)
-
-        # Move to CPU
-        final_vals = final_vals.cpu().numpy()
-        final_doc_indices = final_doc_indices.cpu().numpy()
-
-        # Build final result list
         results = []
-        for i in range(B):
-            res = []
-            for score, idx in zip(final_vals[i], final_doc_indices[i]):
-                res.append((self.ids[int(idx)], float(score)))
-            results.append(res)
 
-        print("\n[search-dense-torch-batch] completed")
+        with torch.inference_mode():
+            for qs in range(0, B, 1024):
+                qe = min(B, qs + 1024)
+                Qc = Q_gpu[qs:qe]
+                qB = Qc.shape[0]
+
+                best_scores = torch.full((qB, top_k), -1e30, device="cuda")
+                best_idx = torch.full((qB, top_k), -1, device="cuda", dtype=torch.long)
+
+                for ds in range(0, N, DOC_CHUNK):
+                    de = min(N, ds + DOC_CHUNK)
+
+                    block = (
+                        torch.from_numpy(np.asarray(DB[ds:de], copy=True))
+                        .to(torch.uint8)
+                        .cuda()
+                    )
+
+                    # XOR (qB, C, P)
+                    xor = torch.bitwise_xor(Qc.unsqueeze(1), block.unsqueeze(0)).to(
+                        torch.uint8
+                    )
+
+                    qB, C, Pn = xor.shape
+                    d_int = torch.zeros((qB, C), dtype=torch.int32, device="cuda")
+
+                    P_CHUNK = 8  # SAFE ON H100
+
+                    for ps in range(0, Pn, P_CHUNK):
+                        pe = min(Pn, ps + P_CHUNK)
+
+                        xs = xor[:, :, ps:pe]  # (qB, C, p_chunk)
+                        xs_long = xs.to(torch.long)
+
+                        pop = self._gpu_lut[xs_long]  # vectorized LUT
+
+                        d_int += pop.sum(dim=2).to(torch.int32)
+
+                    # final scores
+                    d = d_int.to(torch.float32)
+                    scores = D - 2.0 * d
+
+                    scores = D - 2.0 * d
+
+                    vals, idxs = torch.topk(scores, top_k, dim=1)
+                    idxs += ds
+
+                    merged_scores = torch.cat([best_scores, vals], dim=1)
+                    merged_idx = torch.cat([best_idx, idxs], dim=1)
+
+                    new_scores, new_top = torch.topk(merged_scores, top_k, dim=1)
+                    best_scores = new_scores
+                    best_idx = merged_idx.gather(1, new_top)
+
+                # convert chunk to python
+                bs = best_scores.cpu().numpy()
+                bi = best_idx.cpu().numpy()
+
+                for i in range(qB):
+                    row = [
+                        (self.ids[int(bi[i, j])], float(bs[i, j])) for j in range(top_k)
+                    ]
+                    row.sort(key=lambda x: -x[1])
+                    results.append(row)
+
         return results
 
-    
-    # ================================================================
-    # SIMPLE BINARY SEARCH
-    # ================================================================
-    
-    def _build_binary_index(
-        self, 
-        overwrite: bool, 
-        batch_size: int, 
-        show_progress: bool
-    ) -> Path:
-        """Build simple binary quantization index."""
-        packed_dim = (self.meta["dim"] + 7) // 8
-        out_path = self._quant_dir / "binary_embeddings.dat"
-        
-        if out_path.exists() and not overwrite:
-            raise FileExistsError(f"{out_path} exists. Set overwrite=True")
-        
-        print(f"[Binary] Building index at {out_path}")
-        
-        N = self.meta["num"]
-        bin_map = np.memmap(
-            str(out_path),
-            dtype=np.uint8,
-            mode="w+",
-            shape=(N, packed_dim)
-        )
-        
-        use_gpu = self.quant_config.use_gpu and _HAS_TORCH and torch.cuda.is_available()
-        
-        if use_gpu:
-            self._build_binary_gpu(bin_map, packed_dim, batch_size, show_progress)
-        else:
-            self._build_binary_cpu(bin_map, packed_dim, batch_size, show_progress)
-        
-        bin_map.flush()
-        
-        # Save metadata
-        self._binary_packed_dim = packed_dim
-        meta = {
-            "packed_dim": packed_dim,
-            "bitorder": self.quant_config.bitorder,
-            "method": "binary",
-        }
-        with open(self._quant_dir / "binary_meta.json", "w") as f:
-            json.dump(meta, f, indent=2)
-        
-        print("[Binary] Index built successfully")
-        return out_path
-    
-    
-    def _build_binary_gpu(self, bin_map, packed_dim, batch_size, show_progress):
-        """GPU-accelerated binary quantization."""
-        device = "cuda"
-        N = self.meta["num"]
-        
-        with tqdm(total=N, desc="Binary quantization (GPU)", disable=not show_progress) as pbar:
-            for start in range(0, N, batch_size):
-                end = min(start + batch_size, N)
-                batch = np.array(self.embeddings[start:end], dtype=np.float32)
-                
-                t = torch.from_numpy(batch).to(device)
-                norms = torch.norm(t, dim=1, keepdim=True).clamp_min(1e-12)
-                t = t / norms
-                signs = (t >= 0).to(torch.uint8).cpu().numpy()
-                
-                bits = np.packbits(signs, axis=1, bitorder=self.quant_config.bitorder)
-                if bits.shape[1] < packed_dim:
-                    padded = np.zeros((bits.shape[0], packed_dim), dtype=np.uint8)
-                    padded[:, :bits.shape[1]] = bits
-                    bits = padded
-                
-                bin_map[start:end] = bits
-                pbar.update(end - start)
-    
-    
-    def _build_binary_cpu(self, bin_map, packed_dim, batch_size, show_progress):
-        """CPU binary quantization."""
-        N = self.meta["num"]
-        
-        with tqdm(total=N, desc="Binary quantization (CPU)", disable=not show_progress) as pbar:
-            for start in range(0, N, batch_size):
-                end = min(start + batch_size, N)
-                block = self._load_normalized_block(start, end)
-                
-                bits = np.packbits(block >= 0, axis=1, bitorder=self.quant_config.bitorder)
-                if bits.shape[1] < packed_dim:
-                    padded = np.zeros((bits.shape[0], packed_dim), dtype=np.uint8)
-                    padded[:, :bits.shape[1]] = bits
-                    bits = padded
-                
-                bin_map[start:end] = bits
-                pbar.update(end - start)
-    
-    
-    def _search_binary(self, q: np.ndarray, top_k: int, is_batch: bool):
-        """Binary search dispatcher."""
-        self._ensure_binary_index()
-        
-        if not is_batch:
-            return self._search_binary_single(q, top_k)
-        return [self._search_binary_single(qq, top_k) for qq in q]
-    
-    
-    def _search_binary_single(self, q: np.ndarray, top_k: int) -> List[Tuple[str, float]]:
-        """Single query binary search."""
-        q_bits = self._pack_bits(q)
-        
-        N = self.meta["num"]
+    # ---------------------------------------------------------------
+    # CPU SEARCH
+    # ---------------------------------------------------------------
+    def _search_batch_cpu(self, Q_bits, top_k):
+        DB = self._bin
+        N = DB.shape[0]
         D = self.meta["dim"]
-        chunk = 100_000
-        scores = np.empty(N, dtype=np.float32)
-        
-        for start in range(0, N, chunk):
-            end = min(N, start + chunk)
-            block = np.asarray(self._binary_embeddings[start:end])
-            xor = np.bitwise_xor(block, q_bits)
-            dists = _BITCOUNT_LUT[xor].sum(axis=1, dtype=np.int32)
-            scores[start:end] = D - 2 * dists
-        
-        if top_k >= N:
-            idx = np.argsort(-scores)
-        else:
-            idx = np.argpartition(-scores, top_k - 1)[:top_k]
-            idx = idx[np.argsort(-scores[idx])]
-        
-        return [(self.ids[i], float(scores[i])) for i in idx]
-    
-    
-    def _ensure_binary_index(self):
-        """Load binary index if not already loaded."""
-        if self._binary_embeddings is not None:
-            return
-        
-        meta_path = self._quant_dir / "binary_meta.json"
+        B = Q_bits.shape[0]
+
+        CHUNK = 2_000_000
+        ranges = [(s, min(s + CHUNK, N)) for s in range(0, N, CHUNK)]
+
+        heaps = [[] for _ in range(B)]
+
+        def proc(start, end):
+            block = np.asarray(DB[start:end])
+            xor = Q_bits[:, None, :] ^ block[None, :, :]
+            d = _BITCOUNT_LUT[xor].sum(axis=2)
+            scores = D - 2 * d
+
+            for qi in range(B):
+                h = heaps[qi]
+                srow = scores[qi]
+                for j in range(srow.shape[0]):
+                    v = srow[j]
+                    di = start + j
+                    if len(h) < top_k:
+                        heapq.heappush(h, (v, di))
+                    elif v > h[0][0]:
+                        heapq.heapreplace(h, (v, di))
+
+        Parallel(n_jobs=min(220, multiprocessing.cpu_count()), backend="threading")(
+            delayed(proc)(s, e) for s, e in ranges
+        )
+
+        out = []
+        for qi in range(B):
+            row = sorted(heaps[qi], key=lambda x: -x[0])
+            out.append([(self.ids[i], float(s)) for s, i in row])
+        return out
+
+    # ---------------------------------------------------------------
+    # LOAD INDEX
+    # ---------------------------------------------------------------
+    def _try_load(self):
+        meta_path = self.quant_dir / "meta.json"
         if not meta_path.exists():
-            raise FileNotFoundError(
-                "Binary index not found. Run build_quantization_index() first."
-            )
-        
-        with open(meta_path, "r") as f:
-            meta = json.load(f)
-        
-        self._binary_packed_dim = meta["packed_dim"]
-        bin_path = self._quant_dir / "binary_embeddings.dat"
-        
-        self._binary_embeddings = np.memmap(
-            str(bin_path),
-            dtype=np.uint8,
-            mode="r",
-            shape=(self.meta["num"], self._binary_packed_dim)
-        )
-    
-    # ================================================================
-    # RaBitQ SEARCH
-    # ================================================================
-    
-    def _build_rabitq_index(
-        self,
-        training_queries: np.ndarray,
-        training_doc_ids: Optional[List[List[int]]],
-        overwrite: bool,
-        batch_size: int,
-        sample_size: int,
-        show_progress: bool,
-    ) -> Path:
-        """Build RaBitQ index with training."""
-        rabitq_dir = self._quant_dir / "rabitq"
-        rabitq_dir.mkdir(exist_ok=True)
-        
-        centroids_path = rabitq_dir / "centroids.npy"
-        if centroids_path.exists() and not overwrite:
-            raise FileExistsError(f"{centroids_path} exists. Set overwrite=True")
-        
-        print(f"[RaBitQ] Training with {len(training_queries)} queries")
-        
-        # Step 1: Train centroids
-        self._rabitq_centroids = self._train_rabitq_centroids(
-            training_queries,
-            training_doc_ids,
-            sample_size,
-            show_progress,
-        )
-        
-        np.save(centroids_path, self._rabitq_centroids)
-        print(f"[RaBitQ] Centroids saved to {centroids_path}")
-        
-        # Step 2: Quantize all documents
-        print(f"[RaBitQ] Quantizing {self.meta['num']} documents")
-        
-        packed_dim = (self.meta["dim"] + 7) // 8
-        assignments_path = rabitq_dir / "assignments.npy"
-        codes_path = rabitq_dir / "binary_codes.dat"
-        
-        self._rabitq_assignments = np.zeros(self.meta["num"], dtype=np.uint16)
-        codes_map = np.memmap(
+            return
+        with open(meta_path) as f:
+            m = json.load(f)
+
+        self._packed_dim = m["packed_dim"]
+
+        codes_path = self.quant_dir / "codes.dat"
+        self._bin = np.memmap(
             str(codes_path),
             dtype=np.uint8,
-            mode="w+",
-            shape=(self.meta["num"], packed_dim)
+            mode="r",
+            shape=(self.meta["num"], self._packed_dim),
         )
-        
-        use_gpu = self.quant_config.use_gpu and _HAS_TORCH and torch.cuda.is_available()
-        
+
+
+# ---------------------------------------------------------
+# RaBitQ INDEX (Multi-Centroid, GPU/CPU Optimized)
+# ---------------------------------------------------------
+class EmbeddingIndexRaBitQ(EmbeddingIndexBase):
+    def __init__(
+        self, data_dir, quant_config: QuantizationConfig, search_centroids: int = 8
+    ):
+        """
+        search_centroids: L nearest centroids per query (IVF-L)
+        """
+        super().__init__(data_dir)
+
+        self.cfg = quant_config
+        self.L = search_centroids  # multi-centroid search
+        self.quant_dir = self.data_dir / "rabitq"
+        self.quant_dir.mkdir(exist_ok=True)
+
+        # loaded state
+        self.centroids = None
+        self.assignments = None
+        self.codes = None  # memmap binary codes
+        self._packed_dim = None
+
+        # GPU LUT for popcount
+        self._gpu_lut = None
+
+        self._try_load()
+
+    # -----------------------------------------------------
+    # Build (GPU accelerated when possible)
+    # -----------------------------------------------------
+    def build(
+        self, training_queries, overwrite=False, sample_size=100_000, batch=200_000
+    ):
+        """
+        Optimized RaBitQ build:
+            ✓ Normalize full DB on GPU (if available)
+            ✓ Centroid training on GPU
+            ✓ All assignments/residuals/sign-bits on GPU
+            ✓ CPU only packbits + memmap
+            ✓ Supports up to 220-core CPU parallelism
+            ✓ ADDED LOGGING
+        """
+
+        import numpy as np
+        import multiprocessing
+        from joblib import Parallel, delayed
+        import torch
+        import os
+
+        N = self.meta["num"]
+        D = self.meta["dim"]
+        P = (D + 7) // 8
+        use_gpu = _HAS_TORCH and torch.cuda.is_available()
+
+        print(f"[RaBitQ-Build] Starting with N={N:,}, D={D}")
+        print(
+            f"[RaBitQ-Build] k={self.cfg.num_centroids}, iters={self.cfg.train_iterations}"
+        )
+
+        # ======================================================
+        # STEP 0 — Normalize training queries
+        # ======================================================
+        use_gpu = _HAS_TORCH and torch.cuda.is_available()
+
+        print("[RaBitQ-Build] Normalizing training queries…")
         if use_gpu:
-            self._build_rabitq_gpu(codes_map, packed_dim, batch_size, show_progress)
+            tq_t = torch.from_numpy(training_queries).float().cuda()
+            tq_t = torch.nn.functional.normalize(tq_t, dim=1)
+            training_queries = tq_t.cpu().numpy()
         else:
-            self._build_rabitq_cpu(codes_map, packed_dim, batch_size, show_progress)
-        
-        codes_map.flush()
-        np.save(assignments_path, self._rabitq_assignments)
-        
-        # Save metadata
+            training_queries = self._norm_rows(training_queries)
+
+        # ======================================================
+        # STEP 1 — Load DB + Normalize (GPU-first)
+        # ======================================================
+        print("[RaBitQ-Build] Loading embeddings…")
+        if use_gpu:
+            X_t = torch.from_numpy(np.asarray(self.embeddings, dtype=np.float32)).cuda(
+                non_blocking=True
+            )
+
+            print("[RaBitQ-Build] Normalizing full DB on GPU…")
+            X_t = torch.nn.functional.normalize(X_t, p=2, dim=1)
+            X_cpu = None
+        else:
+            print("[RaBitQ-Build] Normalizing full DB on CPU…")
+            X_cpu = self._norm_rows(np.array(self.embeddings, copy=True))
+            X_t = None
+
+        # ======================================================
+        # STEP 2 — Train centroids on GPU
+        # ======================================================
+        print(f"[RaBitQ-Build] Sampling {sample_size:,} docs for KMeans training…")
+
+        if sample_size < N:
+            if use_gpu:
+                idx = np.random.choice(N, sample_size, replace=False)
+                docs = X_t[idx].cpu().numpy()
+            else:
+                idx = np.random.choice(N, sample_size, replace=False)
+                docs = X_cpu[idx]
+        else:
+            docs = X_t.cpu().numpy() if use_gpu else X_cpu
+
+        train_data = np.vstack([training_queries, docs])
+        print(f"[RaBitQ-Build] KMeans training dataset: {train_data.shape}")
+
+        print("[RaBitQ-Build] Training centroids (GPU)…")
+        self.centroids = self._kmeans_cosine_gpu(
+            train_data, self.cfg.num_centroids, self.cfg.train_iterations
+        )
+        np.save(self.quant_dir / "centroids.npy", self.centroids)
+        C = self.centroids
+
+        # ======================================================
+        # LOGGING: CENTROID HEALTH SUMMARY
+        # ======================================================
+        norms = np.linalg.norm(C, axis=1)
+        pair = C @ C.T
+        max_offdiag = (pair - np.eye(len(C))).max()
+
+        print("\n[RaBitQ] Centroid Summary:")
+        print("---------------------------------------")
+        print(f"  shape: {C.shape}")
+        print(f"  mean_norm: {norms.mean():.5f}")
+        print(f"  min_norm : {norms.min():.5f}")
+        print(f"  max_norm : {norms.max():.5f}")
+        print(f"  max pairwise sim (off-diag): {max_offdiag:.5f}")
+        print(f"  num_centroids: {self.cfg.num_centroids}")
+        print("---------------------------------------\n")
+
+        # ======================================================
+        # Prepare output files
+        # ======================================================
+        codes_path = self.quant_dir / "codes.dat"
+        assigns_path = self.quant_dir / "assignments.npy"
+
+        if os.path.exists(codes_path) and not overwrite:
+            raise FileExistsError("RaBitQ codes already exist.")
+
+        self.assignments = np.zeros(N, dtype=np.uint16)
+        codes_mm = np.memmap(str(codes_path), dtype=np.uint8, mode="w+", shape=(N, P))
+
+        # GPU centroids
+        if use_gpu:
+            C_t = torch.from_numpy(C).float().cuda()
+
+        # ======================================================
+        # STEP 3 — ENCODING DB
+        # ======================================================
+        print("[RaBitQ-Build] Encoding residual bits…")
+
+        ranges = [(s, min(s + batch, N)) for s in range(0, N, batch)]
+        if _HAS_TQDM:
+            from tqdm import tqdm
+
+            ranges = tqdm(ranges, desc="RaBitQ Encoding", ncols=90)
+
+        # ======================================================
+        # LOGGING: helper for 1st block
+        # ======================================================
+        logged_first_block = False
+
+        def process_block(start, end):
+            B = end - start
+
+            if use_gpu:
+                block_t = X_t[start:end]
+                sims = block_t @ C_t.T
+                a_t = torch.argmax(sims, dim=1)
+                a = a_t.cpu().numpy()
+                self.assignments[start:end] = a
+
+                cent_t = C_t[a]
+                R = torch.nn.functional.normalize(block_t - cent_t, dim=1)
+                signs = (R >= 0).to(torch.uint8).cpu().numpy()
+            else:
+                block = X_cpu[start:end]
+                sims = block @ C.T
+                a = np.argmax(sims, axis=1)
+                self.assignments[start:end] = a
+
+                R = self._norm_rows(block - C[a])
+                signs = (R >= 0).astype(np.uint8)
+
+            # LOG residual sanity for first block
+            nonlocal logged_first_block
+            if not logged_first_block:
+                if use_gpu:
+                    rn = float(torch.norm(R, dim=1).mean().cpu().item())
+                else:
+                    rn = float(np.linalg.norm(R, axis=1).mean())
+                print(f"[RaBitQ] Residual mean L2 norm (block 0): {rn:.5f}")
+
+                uniq, cnts = np.unique(a, return_counts=True)
+                print("[RaBitQ] Assignment histogram (block 0):")
+                print(" ", dict(zip(uniq.tolist(), cnts.tolist())))
+
+                logged_first_block = True
+
+            # packbits
+            bits = np.packbits(signs, axis=1, bitorder=self.cfg.bitorder)
+
+            if bits.shape[1] < P:
+                pad = np.zeros((B, P), dtype=np.uint8)
+                pad[:, : bits.shape[1]] = bits
+                bits = pad
+
+            codes_mm[start:end] = bits
+
+        Parallel(n_jobs=min(220, multiprocessing.cpu_count()), backend="threading")(
+            delayed(process_block)(s, e) for s, e in ranges
+        )
+
+        codes_mm.flush()
+        np.save(assigns_path, self.assignments)
+
+        # ======================================================
+        # LOGGING: FINAL ASSIGNMENT HISTOGRAM
+        # ======================================================
+        uniq, cnts = np.unique(self.assignments, return_counts=True)
+        print("\n[RaBitQ] FINAL assignment histogram summary:")
+        print(f"  nonempty buckets : {np.sum(cnts > 0)} / {len(cnts)}")
+        print(f"  max bucket size  : {cnts.max()}")
+        print(f"  min bucket size  : {cnts.min()}")
+        print("--------------------------------------------------\n")
+
+        # ======================================================
+        # SAVE META
+        # ======================================================
         meta = {
-            "packed_dim": packed_dim,
-            "num_centroids": self.quant_config.num_centroids,
-            "use_residual": self.quant_config.use_residual,
-            "bitorder": self.quant_config.bitorder,
             "method": "rabitq",
+            "packed_dim": P,
+            "num_centroids": self.cfg.num_centroids,
+            "bitorder": self.cfg.bitorder,
         }
-        with open(rabitq_dir / "rabitq_meta.json", "w") as f:
+        with open(self.quant_dir / "meta.json", "w") as f:
             json.dump(meta, f, indent=2)
-        
-        print("[RaBitQ] Index built successfully")
-        return codes_path
-    
-    
-    def _train_rabitq_centroids(
-        self,
-        training_queries: np.ndarray,
-        training_doc_ids: Optional[List[List[int]]],
-        sample_size: int,
-        show_progress: bool,
-    ) -> np.ndarray:
-        """Train RaBitQ centroids using k-means."""
-        # Normalize queries
-        training_queries = self._normalize_matrix(training_queries)
-        
-        # Sample documents
-        N = self.meta["num"]
-        D = self.meta["dim"]
-        
-        if training_doc_ids:
-            doc_indices = set()
-            for doc_list in training_doc_ids:
-                doc_indices.update(doc_list[:10])
-            doc_indices = list(doc_indices)[:sample_size]
+
+        self._try_load()
+        print("[RaBitQ-Build] DONE ✓ (with full logging).")
+
+    # -----------------------------------------------------
+    # Search (unchanged except logs if desired)
+    # -----------------------------------------------------
+    def search(self, q, top_k=10):
+        q, batch = self._prepare_queries(q)
+        if batch:
+            return self._search_batch(q, top_k)
         else:
-            doc_indices = np.random.choice(N, min(sample_size, N), replace=False)
-        
-        print(f"[RaBitQ] Loading {len(doc_indices)} training documents")
-        training_docs = np.zeros((len(doc_indices), D), dtype=np.float32)
-        
-        for i, idx in enumerate(tqdm(doc_indices, desc="Loading docs", disable=not show_progress)):
-            training_docs[i] = self.embeddings[idx]
-        
-        training_docs = self._normalize_matrix(training_docs)
-        training_data = np.vstack([training_queries, training_docs])
-        
-        print(f"[RaBitQ] Running k-means on {training_data.shape[0]} vectors")
-        
-        use_gpu = self.quant_config.use_gpu and _HAS_TORCH and torch.cuda.is_available()
-        return self._kmeans(
-            training_data,
-            self.quant_config.num_centroids,
-            self.quant_config.train_iterations,
-            use_gpu,
-            show_progress,
+            return self._search_single(q, top_k)
+
+    # ---------------- SINGLE QUERY -----------------------
+    def _search_single(self, q, top_k):
+        C = self.centroids
+        D = self.meta["dim"]
+
+        sims = C @ q
+        L = min(self.L, len(sims))
+        centroids = np.argpartition(-sims, L - 1)[:L]
+        centroids = centroids[np.argsort(-sims[centroids])]
+
+        doc_ids = np.where(np.isin(self.assignments, centroids))[0]
+        if len(doc_ids) == 0:
+            return []
+
+        c0 = centroids[0]
+        q_res = self._norm_vec(q - C[c0])
+        q_bits = np.packbits(
+            (q_res >= 0).astype(np.uint8), axis=0, bitorder=self.cfg.bitorder
         )
-    
-    
-    def _kmeans(
-        self,
-        data: np.ndarray,
-        k: int,
-        iterations: int,
-        use_gpu: bool,
-        show_progress: bool,
-    ) -> np.ndarray:
-        """K-means clustering."""
-        if use_gpu and _HAS_TORCH and torch.cuda.is_available():
-            return self._kmeans_gpu(data, k, iterations, show_progress)
-        return self._kmeans_cpu(data, k, iterations, show_progress)
-    
-    
-    def _kmeans_gpu(self, data: np.ndarray, k: int, iterations: int, show_progress: bool) -> np.ndarray:
-        """GPU k-means."""
-        device = "cuda"
-        data_t = torch.from_numpy(data).to(device)
-        N, D = data.shape
-        
-        # K-means++ init
-        centroids = self._kmeans_plusplus_init(data, k)
-        centroids_t = torch.from_numpy(centroids).to(device)
-        
-        iterator = range(iterations)
-        if show_progress:
-            iterator = tqdm(iterator, desc="K-means")
-        
-        for _ in iterator:
-            distances = torch.cdist(data_t, centroids_t)
-            assignments = torch.argmin(distances, dim=1)
-            
-            new_centroids = torch.zeros_like(centroids_t)
-            for c in range(k):
-                mask = assignments == c
-                if mask.sum() > 0:
-                    new_centroids[c] = data_t[mask].mean(dim=0)
-                else:
-                    new_centroids[c] = data_t[torch.randint(N, (1,))]
-            
-            norms = torch.norm(new_centroids, dim=1, keepdim=True).clamp_min(1e-12)
-            centroids_t = new_centroids / norms
-        
-        return centroids_t.cpu().numpy()
-    
-    
-    def _kmeans_cpu(self, data: np.ndarray, k: int, iterations: int, show_progress: bool) -> np.ndarray:
-        """CPU k-means."""
-        N, D = data.shape
-        centroids = self._kmeans_plusplus_init(data, k)
-        
-        iterator = range(iterations)
-        if show_progress:
-            iterator = tqdm(iterator, desc="K-means (CPU)")
-        
-        for _ in iterator:
-            distances = np.zeros((N, k), dtype=np.float32)
-            for c in range(k):
-                distances[:, c] = np.linalg.norm(data - centroids[c], axis=1)
-            
-            assignments = np.argmin(distances, axis=1)
-            
-            new_centroids = np.zeros_like(centroids)
-            for c in range(k):
-                mask = assignments == c
-                if mask.sum() > 0:
-                    new_centroids[c] = data[mask].mean(axis=0)
-                else:
-                    new_centroids[c] = data[np.random.randint(N)]
-            
-            norms = np.linalg.norm(new_centroids, axis=1, keepdims=True)
-            norms[norms < 1e-12] = 1.0
-            centroids = new_centroids / norms
-        
-        return centroids
-    
-    
-    def _kmeans_plusplus_init(self, data: np.ndarray, k: int) -> np.ndarray:
-        """K-means++ initialization."""
-        N, D = data.shape
-        centroids = np.zeros((k, D), dtype=np.float32)
-        centroids[0] = data[np.random.randint(N)]
-        
-        for i in range(1, min(k, 10)):  # Only do k++ for first 10 to save time
-            dists = np.array([np.linalg.norm(data - centroids[j], axis=1) for j in range(i)]).min(axis=0)
-            probs = dists ** 2
-            probs /= probs.sum()
-            centroids[i] = data[np.random.choice(N, p=probs)]
-        
-        # Random for the rest
+
+        bucket_codes = self.codes[doc_ids]
+
+        xor = np.bitwise_xor(bucket_codes, q_bits)
+        d = _BITCOUNT_LUT[xor].sum(axis=1)
+        approx = D - 2 * d
+
+        if top_k >= len(approx):
+            idx = np.argsort(-approx)
+        else:
+            idx = np.argpartition(-approx, top_k)[:top_k]
+            idx = idx[np.argsort(-approx[idx])]
+
+        cand_ids = doc_ids[idx]
+
+        Xn = self._norm_rows(self.embeddings[cand_ids])
+        scr = Xn @ q
+
+        if top_k >= len(scr):
+            fi = np.argsort(-scr)
+        else:
+            fi = np.argpartition(-scr, top_k)[:top_k]
+            fi = fi[np.argsort(-scr[fi])]
+
+        return [(self.ids[cand_ids[j]], float(scr[j])) for j in fi]
+
+    # ---------------- BATCH SEARCH ------------------------
+
+    def _search_batch(self, Q, top_k):
+        """
+        Full GPU-accelerated multi-centroid batch search.
+        Streams DB chunks, supports 100M+ docs on H100.
+        ADDED: optional logging markers
+        """
+        B = Q.shape[0]
+        C = self.centroids
+        D = self.meta["dim"]
+        N = self.meta["num"]
+        P = self._packed_dim
+        A = self.assignments
+        codes = self.codes
+
+        use_gpu = _HAS_TORCH and torch.cuda.is_available()
+
+        # -----------------------------
+        # 1. Multi-centroid assignment
+        # -----------------------------
+        if use_gpu:
+            Q_t = torch.from_numpy(Q).float().cuda()
+            Q_t = torch.nn.functional.normalize(Q_t, dim=1)
+            Q = Q_t.cpu().numpy()
+            C_t = torch.from_numpy(C).float().cuda()
+            sims = Q_t @ C_t.T
+            sims_cpu = sims.cpu().numpy()
+        else:
+            Q = self._norm_rows(Q)
+            sims_cpu = Q @ C.T
+
+        L = min(self.L, C.shape[0])
+        topL = np.argpartition(-sims_cpu, L - 1, axis=1)[:, :L]
+
+        # -----------------------------
+        # Pre-allocate results
+        # -----------------------------
+        out_scores = [None] * B
+        out_indices = [None] * B
+
+        DB_CHUNK = 150_000
+
+        # GPU LUT for popcount
+        if use_gpu and self._gpu_lut is None:
+            lut = torch.tensor(
+                [bin(i).count("1") for i in range(256)],
+                dtype=torch.uint8,
+                device="cuda",
+            ).reshape(-1)
+            self._gpu_lut = lut
+
+        QUERY_BATCH = 32 if use_gpu else 1
+
+        # -----------------------------
+        # 2. Process queries in micro-batches
+        # -----------------------------
+        for qb_start in range(0, B, QUERY_BATCH):
+            qb_end = min(B, qb_start + QUERY_BATCH)
+            q_batch = Q[qb_start:qb_end]
+            b = q_batch.shape[0]
+
+            if use_gpu:
+                Qb_t = torch.from_numpy(q_batch).float().cuda()
+
+            # residual vs best centroid only
+            c0 = sims_cpu[qb_start:qb_end].argmax(axis=1)
+            q_res = q_batch - C[c0]
+            q_res = self._norm_rows(q_res)
+            q_bits = (q_res >= 0).astype(np.uint8)
+            q_bits = np.packbits(q_bits, axis=1, bitorder=self.cfg.bitorder)
+
+            # candidate IDs for each query in the micro-batch
+            cand_ids_list = []
+            for qi in range(b):
+                Lc = topL[qb_start + qi]
+                mask = np.isin(A, Lc)
+                cand = np.where(mask)[0]
+                cand_ids_list.append(cand)
+
+            # allocate top-k buffers
+            best_scores = [np.full(top_k, -np.inf, dtype=np.float32) for _ in range(b)]
+            best_indices = [np.full(top_k, -1, dtype=np.int64) for _ in range(b)]
+
+            # -----------------------------
+            # 3. STREAM DB CHUNKS
+            # -----------------------------
+            for i, cand_ids in enumerate(cand_ids_list):
+                if len(cand_ids) == 0:
+                    continue
+
+                Csize = len(cand_ids)
+
+                # optional logging
+                # print(f"[RaBitQ-Search] Query {qb_start+i} candidate set: {Csize}")
+
+                for start in range(0, Csize, DB_CHUNK):
+                    end = min(start + DB_CHUNK, Csize)
+                    block_ids = cand_ids[start:end]
+                    block = np.asarray(codes[block_ids])
+
+                    if use_gpu:
+                        q_t = torch.from_numpy(q_bits[i]).cuda()
+                        docs_t = torch.from_numpy(block).cuda()
+
+                        xor = torch.bitwise_xor(docs_t, q_t)
+                        d = self._gpu_lut[xor.reshape(-1).long()]
+                        d = d.reshape(xor.shape).sum(dim=1).float()
+                        approx = (D - 2 * d).cpu().numpy()
+                    else:
+                        xor = np.bitwise_xor(block, q_bits[i])
+                        dd = _BITCOUNT_LUT[xor].sum(axis=1)
+                        approx = D - 2 * dd
+
+                    # merge top-k
+                    s = best_scores[i]
+                    idx = best_indices[i]
+
+                    if len(approx) <= top_k:
+                        cand_scores = approx
+                        cand_ids2 = block_ids
+                    else:
+                        t = np.argpartition(-approx, top_k)[:top_k]
+                        cand_scores = approx[t]
+                        cand_ids2 = block_ids[t]
+
+                    merged_s = np.concatenate([s, cand_scores])
+                    merged_i = np.concatenate([idx, cand_ids2])
+
+                    if len(merged_s) > top_k:
+                        tk = np.argpartition(-merged_s, top_k - 1)[:top_k]
+                        merged_s = merged_s[tk]
+                        merged_i = merged_i[tk]
+
+                    order = np.argsort(-merged_s)
+                    best_scores[i] = merged_s[order]
+                    best_indices[i] = merged_i[order]
+
+            # -----------------------------
+            # 4. EXACT RERANK (GPU if available)
+            # -----------------------------
+            if use_gpu:
+                for i in range(b):
+                    ids = best_indices[i]
+                    if ids[0] < 0:
+                        out_scores[qb_start + i] = []
+                        out_indices[qb_start + i] = []
+                        continue
+
+                    vecs = torch.from_numpy(self.embeddings[ids]).float().cuda()
+                    vecs = torch.nn.functional.normalize(vecs, dim=1)
+                    qv = Qb_t[i]
+                    scr = (vecs @ qv).cpu().numpy()
+                    order = np.argsort(-scr)
+
+                    out_scores[qb_start + i] = scr[order][:top_k]
+                    out_indices[qb_start + i] = ids[order][:top_k]
+            else:
+                for i in range(b):
+                    ids = best_indices[i]
+                    if ids[0] < 0:
+                        out_scores[qb_start + i] = []
+                        out_indices[qb_start + i] = []
+                        continue
+
+                    Xn = self._norm_rows(self.embeddings[ids])
+                    scr = Xn @ q_batch[i]
+                    order = np.argsort(-scr)
+
+                    out_scores[qb_start + i] = scr[order][:top_k]
+                    out_indices[qb_start + i] = ids[order][:top_k]
+
+        # -----------------------------
+        # 5. Format final results
+        # -----------------------------
+        results = []
+        for i in range(B):
+            if len(out_scores[i]) == 0:
+                results.append([])
+                continue
+
+            res = [
+                (self.ids[int(idx)], float(score))
+                for idx, score in zip(out_indices[i], out_scores[i])
+            ]
+            results.append(res)
+
+        return results
+
+    # -----------------------------------------------------
+    # GPU Cosine KMeans WITH LOGGING
+    # -----------------------------------------------------
+    def _kmeans_cosine_gpu(self, X, k, iters):
+        """
+        GPU-accelerated cosine KMeans.
+        ADDED LOGGING: inertia, drift, empty clusters
+        """
+        import torch
+
+        N, D = X.shape
+
+        use_gpu = _HAS_TORCH and torch.cuda.is_available()
+        if not use_gpu:
+            print("[RaBitQ-KMeans] GPU not available → CPU fallback")
+            return self._kmeans_cosine_cpu(X, k, iters)
+
+        X_t = torch.from_numpy(X).float().cuda()
+
+        # init centroids
+        centroids = [X[np.random.randint(N)]]
+        for i in range(1, min(k, 10)):
+            C_t = torch.from_numpy(np.stack(centroids)).float().cuda()
+            sims = (X_t @ C_t.T).max(dim=1).values
+            d = 1 - sims
+            p = (d * d) / torch.sum(d * d)
+            idx = torch.multinomial(p, 1)
+            centroids.append(X[int(idx)])
+
         if k > 10:
-            centroids[10:] = data[np.random.choice(N, k - 10, replace=False)]
-        
-        return centroids
-    
-    
-    def _build_rabitq_gpu(self, codes_map, packed_dim, batch_size, show_progress):
-        """GPU RaBitQ quantization."""
-        device = "cuda"
-        centroids_t = torch.from_numpy(self._rabitq_centroids).to(device)
-        N = self.meta["num"]
-        
-        with tqdm(total=N, desc="RaBitQ quantization (GPU)", disable=not show_progress) as pbar:
-            for start in range(0, N, batch_size):
-                end = min(start + batch_size, N)
-                
-                batch = np.array(self.embeddings[start:end], dtype=np.float32)
-                batch = self._normalize_matrix(batch)
-                batch_t = torch.from_numpy(batch).to(device)
-                
-                distances = torch.cdist(batch_t, centroids_t)
-                assignments = torch.argmin(distances, dim=1)
-                self._rabitq_assignments[start:end] = assignments.cpu().numpy()
-                
-                if self.quant_config.use_residual:
-                    assigned_centroids = centroids_t[assignments]
-                    residuals = batch_t - assigned_centroids
-                    norms = torch.norm(residuals, dim=1, keepdim=True).clamp_min(1e-12)
-                    to_quantize = residuals / norms
-                else:
-                    to_quantize = batch_t
-                
-                signs = (to_quantize >= 0).to(torch.uint8).cpu().numpy()
-                bits = np.packbits(signs, axis=1, bitorder=self.quant_config.bitorder)
-                
-                if bits.shape[1] < packed_dim:
-                    padded = np.zeros((bits.shape[0], packed_dim), dtype=np.uint8)
-                    padded[:, :bits.shape[1]] = bits
-                    bits = padded
-                
-    
-    def _build_rabitq_cpu(self, codes_map, packed_dim, batch_size, show_progress):
-        """CPU RaBitQ quantization."""
-        N = self.meta["num"]
-        
-        with tqdm(total=N, desc="RaBitQ quantization (CPU)", disable=not show_progress) as pbar:
-            for start in range(0, N, batch_size):
-                end = min(start + batch_size, N)
-                
-                batch = self._load_normalized_block(start, end)
-                
-                distances = np.zeros((batch.shape[0], self._rabitq_centroids.shape[0]))
-                for c in range(self._rabitq_centroids.shape[0]):
-                    distances[:, c] = np.linalg.norm(batch - self._rabitq_centroids[c], axis=1)
-                
-                assignments = np.argmin(distances, axis=1)
-                self._rabitq_assignments[start:end] = assignments
-                
-                if self.quant_config.use_residual:
-                    assigned_centroids = self._rabitq_centroids[assignments]
-                    residuals = batch - assigned_centroids
-                    norms = np.linalg.norm(residuals, axis=1, keepdims=True)
-                    norms[norms < 1e-12] = 1.0
-                    to_quantize = residuals / norms
-                else:
-                    to_quantize = batch
-                
-                signs = (to_quantize >= 0).astype(np.uint8)
-                bits = np.packbits(signs, axis=1, bitorder=self.quant_config.bitorder)
-                
-                if bits.shape[1] < packed_dim:
-                    padded = np.zeros((bits.shape[0], packed_dim), dtype=np.uint8)
-                    padded[:, :bits.shape[1]] = bits
-                    bits = padded
-                
-                codes_map[start:end] = bits
-                pbar.update(end - start)
-    
-    
-    def _search_rabitq(self, q: np.ndarray, top_k: int, is_batch: bool, rerank_factor: int):
-        """RaBitQ search dispatcher."""
-        self._ensure_rabitq_index()
-        
-        if not is_batch:
-            return self._search_rabitq_single(q, top_k, rerank_factor)
-        return [self._search_rabitq_single(qq, top_k, rerank_factor) for qq in q]
-    
-    
-    def _search_rabitq_single(
-        self,
-        query: np.ndarray,
-        top_k: int,
-        rerank_factor: int,
-    ) -> List[Tuple[str, float]]:
-        """Single query RaBitQ search with reranking."""
-        # Find nearest centroid for query
-        distances = np.linalg.norm(self._rabitq_centroids - query, axis=1)
-        query_centroid_idx = int(np.argmin(distances))
-        
-        # Compute query residual
-        if self.quant_config.use_residual:
-            query_residual = query - self._rabitq_centroids[query_centroid_idx]
-            query_residual = self._normalize_vector(query_residual)
-            query_to_quantize = query_residual
-        else:
-            query_to_quantize = query
-        
-        # Quantize query
-        query_bits = self._pack_bits(query_to_quantize)
-        
-        # Binary search: retrieve top candidates
-        candidates_k = min(top_k * rerank_factor, self.meta["num"])
-        candidate_indices = self._rabitq_binary_search(query_bits, candidates_k)
-        
-        # Rerank with exact dot product
-        scores = np.zeros(len(candidate_indices), dtype=np.float32)
-        for i, idx in enumerate(candidate_indices):
-            doc_vec = self.embeddings[idx]
-            doc_vec = self._normalize_vector(doc_vec)
-            scores[i] = np.dot(query, doc_vec)
-        
-        # Get top-k after reranking
-        if top_k >= len(scores):
-            top_indices = np.argsort(-scores)
-        else:
-            top_indices = np.argpartition(-scores, top_k - 1)[:top_k]
-            top_indices = top_indices[np.argsort(-scores[top_indices])]
-        
-        return [(self.ids[candidate_indices[i]], float(scores[i])) for i in top_indices]
-    
-    
-    def _rabitq_binary_search(self, query_bits: np.ndarray, top_k: int) -> List[int]:
-        """Fast binary search for RaBitQ."""
-        N = self.meta["num"]
-        D = self.meta["dim"]
-        chunk = 100_000
-        
-        all_indices = []
-        all_scores = []
-        
-        for start in range(0, N, chunk):
-            end = min(N, start + chunk)
-            block = np.asarray(self._rabitq_codes[start:end])
-            
-            xor = np.bitwise_xor(block, query_bits)
-            dists = _BITCOUNT_LUT[xor].sum(axis=1)
-            scores = D - 2 * dists
-            
-            all_indices.append(np.arange(start, end))
-            all_scores.append(scores)
-        
-        all_indices = np.concatenate(all_indices)
-        all_scores = np.concatenate(all_scores)
-        
-        if top_k >= len(all_scores):
-            top_idx = np.argsort(-all_scores)
-        else:
-            top_idx = np.argpartition(-all_scores, top_k - 1)[:top_k]
-            top_idx = top_idx[np.argsort(-all_scores[top_idx])]
-        
-        return all_indices[top_idx].tolist()
-    
-    
-    def _ensure_rabitq_index(self):
-        """Load RaBitQ index if not already loaded."""
-        rabitq_dir = self._quant_dir / "rabitq"
-        
-        if self._rabitq_centroids is None:
-            centroids_path = rabitq_dir / "centroids.npy"
-            if not centroids_path.exists():
-                raise FileNotFoundError(
-                    "RaBitQ index not found. Run build_quantization_index() with training_queries first."
+            extra = np.random.choice(N, k - 10, replace=False)
+            for e in extra:
+                centroids.append(X[e])
+
+        C = torch.from_numpy(np.vstack(centroids)).float().cuda()
+        C = torch.nn.functional.normalize(C, dim=1)
+
+        prevC = C.clone()
+
+        print(f"[RaBitQ-KMeans] Running {iters} iterations…")
+
+        for it in range(iters):
+            sims = X_t @ C.T
+            a = torch.argmax(sims, dim=1)
+
+            # ---- LOGGING ----
+            with torch.no_grad():
+                dist = 1 - sims[torch.arange(N), a]
+                inertia = float(dist.mean().cpu())
+
+                counts = torch.bincount(a, minlength=k).cpu().numpy()
+                drift = torch.norm(C - prevC, dim=1).cpu().numpy()
+
+                print(
+                    f"[KMeans] iter={it + 1}/{iters} "
+                    f"inertia={inertia:.5f} "
+                    f"mean_drift={drift.mean():.5f} "
+                    f"max_drift={drift.max():.5f} "
+                    f"empty={np.sum(counts == 0)}"
                 )
-            self._rabitq_centroids = np.load(centroids_path)
-        
-        if self._rabitq_assignments is None:
-            assignments_path = rabitq_dir / "assignments.npy"
-            self._rabitq_assignments = np.load(assignments_path)
-        
-        if self._rabitq_codes is None:
-            meta_path = rabitq_dir / "rabitq_meta.json"
-            with open(meta_path, "r") as f:
-                meta = json.load(f)
-            
-            packed_dim = meta["packed_dim"]
-            codes_path = rabitq_dir / "binary_codes.dat"
-            
-            self._rabitq_codes = np.memmap(
-                str(codes_path),
-                dtype=np.uint8,
-                mode="r",
-                shape=(self.meta["num"], packed_dim)
-            )
-    
-    # ================================================================
-    # UTILITIES
-    # ================================================================
-    
-    def _try_load_quantization_index(self):
-        """Try to auto-load existing quantization index."""
-        try:
-            if self.index_type == "binary":
-                self._ensure_binary_index()
-            elif self.index_type == "rabitq":
-                self._ensure_rabitq_index()
-        except FileNotFoundError:
-            pass  # Index not built yet
-    
-    
-    def _prepare_queries(self, query_emb: np.ndarray) -> Tuple[np.ndarray, bool]:
-        """Normalize and prepare query."""
-        q = np.asarray(query_emb, dtype=np.float32)
-        if q.ndim == 1:
-            return self._normalize_vector(q), False
-        elif q.ndim == 2:
-            return self._normalize_matrix(q), True
-        else:
-            raise ValueError("query_emb must be 1D or 2D array")
-    
-    
-    def _pack_bits(self, vec: np.ndarray) -> np.ndarray:
-        """Pack a vector into binary representation."""
-        normalized = self._normalize_vector(vec)
-        bits = np.packbits(normalized >= 0, axis=-1, bitorder=self.quant_config.bitorder)
-        
-        packed_dim = self._binary_packed_dim or (self.meta["dim"] + 7) // 8
-        
-        if bits.shape[0] == packed_dim:
-            return bits.astype(np.uint8, copy=False)
-        
-        padded = np.zeros(packed_dim, dtype=np.uint8)
-        padded[:bits.shape[0]] = bits
-        return padded
-    
-    
-    def _load_normalized_block(self, start: int, end: int) -> np.ndarray:
-        """Load and normalize a block of embeddings."""
-        block = np.array(self.embeddings[start:end], dtype=np.float32, copy=True)
-        if block.size == 0:
-            return block
-        return self._normalize_matrix(block)
-    
-    
-    def _normalize_vector(self, vec: np.ndarray) -> np.ndarray:
-        """Normalize a single vector."""
-        vec = vec.astype(np.float32, copy=False)
-        norm = np.linalg.norm(vec)
-        if norm <= _EPS:
-            return vec
-        return vec / norm
-    
-    
-    def _normalize_matrix(self, mat: np.ndarray) -> np.ndarray:
-        """Normalize rows of a matrix."""
-        if mat.ndim != 2:
-            raise ValueError("Expected 2D array for normalization")
-        norms = np.linalg.norm(mat, axis=1, keepdims=True)
-        norms = np.clip(norms, _EPS, None)
-        mat = mat / norms
-        return mat
 
+            prevC = C.clone()
 
-if __name__ == "__main__":
-    """
-    Quick start guide for building RaBitQ index.
-    """
-    import argparse
-    
-    parser = argparse.ArgumentParser(description="Embedding Index with RaBitQ support")
-    parser.add_argument("--data-dir", required=True, help="Path to embeddings directory")
-    parser.add_argument(
-        "--index-type", 
-        choices=["standard", "binary", "rabitq"],
-        default="standard",
-        help="Type of index to use"
-    )
-    parser.add_argument("--build", action="store_true", help="Build quantization index")
-    parser.add_argument(
-        "--training-queries",
-        help="Path to training queries .npy file (required for RaBitQ)"
-    )
-    parser.add_argument("--num-centroids", type=int, default=256)
-    parser.add_argument("--batch-size", type=int, default=50_000)
-    parser.add_argument("--sample-size", type=int, default=100_000)
-    parser.add_argument("--overwrite", action="store_true")
-    
-    args = parser.parse_args()
-    
-    # Create config
-    if args.index_type == "rabitq":
-        config = QuantizationConfig(
-            method="rabitq",
-            num_centroids=args.num_centroids,
-            use_residual=True,
-            train_iterations=20,
-            use_gpu=True
-        )
-    elif args.index_type == "binary":
-        config = QuantizationConfig(
-            method="binary",
-            use_gpu=True
-        )
-    else:
-        config = None
-    
-    # Initialize index
-    index = EmbeddingIndex(
-        data_dir=args.data_dir,
-        index_type=args.index_type,
-        quantization_config=config
-    )
-    
-    # Build if requested
-    if args.build:
-        if args.index_type == "rabitq":
-            if not args.training_queries:
-                raise ValueError("--training-queries required for RaBitQ")
-            
-            training_queries = np.load(args.training_queries)
-            print(f"Loaded {len(training_queries)} training queries")
-            
-            index.build_quantization_index(
-                training_queries=training_queries,
-                overwrite=args.overwrite,
-                batch_size=args.batch_size,
-                sample_size=args.sample_size,
-                show_progress=True
+            # update
+            newC = torch.zeros_like(C)
+            for j in range(k):
+                mask = a == j
+                if int(mask.sum()) > 0:
+                    newC[j] = X_t[mask].mean(dim=0)
+                else:
+                    ridx = int(torch.randint(N, (1,)))
+                    newC[j] = X_t[ridx]
+
+            C = torch.nn.functional.normalize(newC, dim=1)
+
+        print("[RaBitQ-KMeans] Training complete.")
+
+        return C.cpu().numpy()
+
+    # -----------------------------------------------------
+    # CPU fallback KMeans WITH LOGGING
+    # -----------------------------------------------------
+    def _kmeans_cosine_cpu(self, X, k, iters):
+        """
+        CPU fallback KMeans (cosine)
+        ADDED LOGGING
+        """
+        N, D = X.shape
+        centroids = [X[np.random.randint(N)]]
+
+        for i in range(1, min(k, 10)):
+            sims = X @ np.stack(centroids).T
+            d = 1 - sims.max(axis=1)
+            p = (d * d) / np.sum(d * d)
+            centroids.append(X[np.random.choice(N, p=p)])
+
+        if k > 10:
+            extra = np.random.choice(N, k - 10, replace=False)
+            for e in extra:
+                centroids.append(X[e])
+
+        C = self._norm_rows(np.vstack(centroids))
+
+        print(f"[RaBitQ-KMeans-CPU] Running {iters} iterations…")
+
+        prevC = C.copy()
+
+        for it in range(iters):
+            sims = X @ C.T
+            a = np.argmax(sims, axis=1)
+
+            dist = 1 - sims[np.arange(N), a]
+            inertia = dist.mean()
+            counts = np.bincount(a, minlength=k)
+            drift = np.linalg.norm(C - prevC, axis=1)
+
+            print(
+                f"[KMeans-CPU] iter={it + 1}/{iters} "
+                f"inertia={inertia:.5f} "
+                f"mean_drift={drift.mean():.5f} "
+                f"max_drift={drift.max():.5f} "
+                f"empty={np.sum(counts == 0)}"
             )
-        else:
-            index.build_quantization_index(
-                overwrite=args.overwrite,
-                batch_size=args.batch_size,
-                show_progress=True
+
+            prevC = C.copy()
+
+            newC = np.zeros_like(C)
+            for j in range(k):
+                mask = a == j
+                if np.any(mask):
+                    newC[j] = X[mask].mean(axis=0)
+                else:
+                    newC[j] = X[np.random.randint(N)]
+
+            C = self._norm_rows(newC)
+
+        print("[RaBitQ-KMeans-CPU] Training complete.")
+
+        return C
+
+    # -----------------------------------------------------
+    # Loader
+    # -----------------------------------------------------
+    def _try_load(self):
+        meta_path = self.quant_dir / "meta.json"
+        if not meta_path.exists():
+            return
+
+        with open(meta_path) as f:
+            m = json.load(f)
+
+        P = m["packed_dim"]
+        self._packed_dim = P
+
+        Cpath = self.quant_dir / "centroids.npy"
+        Apth = self.quant_dir / "assignments.npy"
+        Cdpth = self.quant_dir / "codes.dat"
+
+        if Cpath.exists():
+            self.centroids = np.load(Cpath)
+        if Apth.exists():
+            self.assignments = np.load(Apth)
+        if Cdpth.exists():
+            self.codes = np.memmap(
+                str(Cdpth), dtype=np.uint8, mode="r", shape=(self.meta["num"], P)
             )
-        
-        print(f"✓ {args.index_type} index built successfully!")
-    
-    print(f"\nIndex ready. Type: {args.index_type}")
-    print(f"Total embeddings: {index.meta['num']:,}")
-    print(f"Dimension: {index.meta['dim']}")
